@@ -18,7 +18,6 @@ test('anthropicModelList exposes all Venice models with reasoning-aware claude I
   assert.ok(list.data.every((m) => /^claude-(?:mythos-)?venice-[0-9a-f]{8}$/.test(m.id)))
   assert.equal(list.data[0].id, toAnthropicModelId('deepseek-v4-1-flash'))
   assert.match(list.data[0].id, /^claude-mythos-venice-/)
-  assert.equal(list.data[0].supports_1m, true)
   assert.equal(list.data[0].display_name, 'DeepSeek V4.1 Flash (1017) (free)')
   const noReasoning = list.data.find((m) => m.display_name.startsWith('Venice Uncensored 1.2'))
   assert.ok(noReasoning)

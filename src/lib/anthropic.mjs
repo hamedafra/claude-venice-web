@@ -71,8 +71,6 @@ export function anthropicModelList() {
         name: displayName,
         created_at: '2026-01-01T00:00:00Z',
         context_length: model.context,
-        max_input_tokens: model.context,
-        supports_1m: model.context >= 1_000_000,
         credit: !!model.credit,
       }
     })
