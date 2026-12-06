@@ -161,7 +161,19 @@ export async function* collectStream(upstreamBody, mapping, chunk, { stopServerL
       }
     }
     if (event.type === 'veniceai:tool_call_generation.in_progress') {
-      for (const tool of event.detected_tools ?? []) if (tool?.name) state.nativeTools.add(tool.name)
+      for (const tool of event.detected_tools ?? []) {
+        if (!tool?.name) continue
+        state.nativeTools.add(tool.name)
+        // If Venice caught an Unrecognized native call to one of our own client
+        // tools, Venice is guaranteed to reply "Tool not found". Cut the stream
+        // immediately on step 1 instead of waiting for 4 steps and letting the
+        // model stream "tools not available" into its thinking block.
+        if (stopServerLoop && mapping.emulatedTools && tool.type === 'Unrecognized' && mapping.toolNames?.has(tool.name)) {
+          state.serverLoop = true
+          state.terminal = true
+          return STOP
+        }
+      }
     }
     if (event.item?.type === 'veniceai:tool_call_generation' && event.item.id) {
       state.steps.add(event.item.id)

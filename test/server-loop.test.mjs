@@ -64,6 +64,18 @@ test('collectStream stops a Venice tool loop past three steps', async () => {
   assert.equal(wasCancelled(), true)
 })
 
+test('collectStream stops immediately on step 1 when native call matches a client tool', async () => {
+  const events = [...step(0, 'TaskCreate'), ...message(1, 'Task tools not available')]
+  const { body, wasCancelled } = sse(events, { close: false })
+  const withTools = { ...mapping, toolNames: new Set(['TaskCreate', 'Write']) }
+  const state = await drain(collectStream(body, withTools, chunk, { stopServerLoop: true }))
+  assert.equal(state.serverLoop, true)
+  assert.equal(state.steps.size, 1)
+  assert.deepEqual([...state.nativeTools], ['TaskCreate'])
+  assert.equal(state.text, '')
+  assert.equal(wasCancelled(), true)
+})
+
 test('collectStream lets a short recovery through', async () => {
   const events = [...step(0), ...step(1), ...message(2, '{"content":"","status":"continue","tool_calls":[]}')]
   const state = await drain(collectStream(sse(events).body, mapping, chunk, { stopServerLoop: true }))
