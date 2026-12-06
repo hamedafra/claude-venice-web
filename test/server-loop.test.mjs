@@ -64,16 +64,41 @@ test('collectStream stops a Venice tool loop past three steps', async () => {
   assert.equal(wasCancelled(), true)
 })
 
-test('collectStream stops immediately on step 1 when native call matches a client tool', async () => {
-  const events = [...step(0, 'TaskCreate'), ...message(1, 'Task tools not available')]
+test('collectStream stops immediately on step 1 for any Unrecognized native call with client tools and drops buffered reasoning', async () => {
+  const reasoningEvents = [
+    { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning' } },
+    { type: 'response.output_text.delta', output_index: 0, delta: 'Hmm, tools not found' },
+  ]
+  const events = [...reasoningEvents, ...step(1, 'bash'), ...message(2, 'Task tools not available')]
   const { body, wasCancelled } = sse(events, { close: false })
-  const withTools = { ...mapping, toolNames: new Set(['TaskCreate', 'Write']) }
-  const state = await drain(collectStream(body, withTools, chunk, { stopServerLoop: true }))
+  const withTools = { ...mapping, toolNames: new Set(['TaskCreate', 'Write', 'mcp__workspace__bash']) }
+  const yielded = []
+  const gen = collectStream(body, withTools, chunk, { stopServerLoop: true, bufferReasoning: true })
+  let cur
+  while (!(cur = await gen.next()).done) yielded.push(cur.value)
+  const state = cur.value
   assert.equal(state.serverLoop, true)
   assert.equal(state.steps.size, 1)
-  assert.deepEqual([...state.nativeTools], ['TaskCreate'])
+  assert.deepEqual([...state.nativeTools], ['bash'])
   assert.equal(state.text, '')
+  assert.deepEqual(yielded, [])
+  assert.deepEqual(state.chunks, [])
   assert.equal(wasCancelled(), true)
+})
+
+test('collectStream keeps buffered reasoning in state.chunks when no server loop occurs', async () => {
+  const events = [
+    { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning' } },
+    { type: 'response.output_text.delta', output_index: 0, delta: 'plan step' },
+    ...message(1, '{"content":"ok","status":"done","tool_calls":[]}'),
+  ]
+  const yielded = []
+  const gen = collectStream(sse(events).body, mapping, chunk, { stopServerLoop: true, bufferReasoning: true })
+  let cur
+  while (!(cur = await gen.next()).done) yielded.push(cur.value)
+  assert.deepEqual(yielded, [])
+  assert.deepEqual(cur.value.chunks, [{ delta: { reasoning_content: 'plan step' } }])
+  assert.equal(cur.value.serverLoop, false)
 })
 
 test('collectStream lets a short recovery through', async () => {

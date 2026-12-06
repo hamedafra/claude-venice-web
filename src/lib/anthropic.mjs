@@ -257,8 +257,10 @@ export function anthropicToOpenAI(body) {
 
   if (body.thinking?.type === 'disabled') {
     openaiBody.reasoning_effort = 'none'
-  } else if (body.thinking?.type === 'enabled' || body.thinking?.type === 'adaptive') {
+  } else if (body.thinking?.type === 'enabled') {
     openaiBody.reasoning_effort = 'high'
+  } else if (body.thinking?.type === 'adaptive') {
+    openaiBody.reasoning_effort = 'adaptive'
   }
 
   return openaiBody
