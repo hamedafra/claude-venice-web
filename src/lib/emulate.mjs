@@ -835,6 +835,9 @@ const PARAMETER_BLOCK = new RegExp(
   'giu',
 )
 
+const SYSTEM_WARNING = /<\s*system_warning\s*>[\s\S]*?<\/\s*system_warning\s*>/giu
+const STRAY_THINK = /<\/?\s*think\s*>/giu
+
 /**
  * Removes tool-call markup and invented tool blocks from visible text. A
  * parameter block keeps its text only when it is the turn's `content`; any
@@ -842,6 +845,8 @@ const PARAMETER_BLOCK = new RegExp(
  */
 export function stripToolMarkup(text) {
   return (text ?? '')
+    .replace(SYSTEM_WARNING, '')
+    .replace(STRAY_THINK, '')
     .replace(PARAMETER_BLOCK, (_, name, inner) => (name === 'content' ? inner : ''))
     .replace(MARKUP, '')
     .replace(/\n{3,}/g, '\n\n')

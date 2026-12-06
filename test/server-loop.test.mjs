@@ -13,6 +13,7 @@ import {
   shouldRetry,
   toPlainChatRequest,
   toVeniceRequest,
+  stripToolMarkup,
 } from '../src/lib/emulate.mjs'
 
 const sse = (events, { close = true } = {}) => {
@@ -262,4 +263,9 @@ test('serializeToolsForPrompt compacts huge tool lists while preserving schema f
   assert.equal(parsed[0].name, 'tool_0')
   assert.deepEqual(parsed[0].parameters.required, ['arg1'])
   assert.deepEqual(parsed[0].parameters.properties.mode.enum, ['fast', 'full'])
+})
+
+test('stripToolMarkup removes Venice <system_warning> blocks and stray </think> tags', () => {
+  const dirty = 'در حال نوشتن\n<system_warning>Malformed tool call: bad JSON</system_warning>\n</think>\nتمام شد'
+  assert.equal(stripToolMarkup(dirty), 'در حال نوشتن\n\nتمام شد')
 })
