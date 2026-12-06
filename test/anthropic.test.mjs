@@ -11,17 +11,30 @@ import {
 } from '../src/lib/anthropic.mjs'
 import { DEFAULT_MODEL } from '../src/lib/models.mjs'
 
-test('anthropicModelList exposes all Venice models with neutral claude-venice-<hex> IDs, free first then credit', () => {
+test('anthropicModelList exposes all Venice models with reasoning-aware claude IDs, free first then credit', () => {
   const list = anthropicModelList()
   assert.equal(list.has_more, false)
   assert.ok(list.data.length >= 120)
-  assert.ok(list.data.every((m) => /^claude-venice-[0-9a-f]{8}$/.test(m.id)))
+  assert.ok(list.data.every((m) => /^claude-(?:mythos-)?venice-[0-9a-f]{8}$/.test(m.id)))
   assert.equal(list.data[0].id, toAnthropicModelId('deepseek-v4-1-flash'))
+  assert.match(list.data[0].id, /^claude-mythos-venice-/)
+  assert.equal(list.data[0].supports_1m, true)
   assert.equal(list.data[0].display_name, 'DeepSeek V4.1 Flash (1017) (free)')
+  const noReasoning = list.data.find((m) => m.display_name.startsWith('Venice Uncensored 1.2'))
+  assert.ok(noReasoning)
+  assert.match(noReasoning.id, /^claude-venice-[0-9a-f]{8}$/)
   const firstCredit = list.data.findIndex((m) => m.credit)
   const lastFree = list.data.findLastIndex((m) => !m.credit)
   assert.ok(lastFree >= 0 && firstCredit > lastFree)
   assert.match(list.data[firstCredit].display_name, /\(credit\)$/)
+})
+
+test('anthropicToOpenAI maps output_config.effort to Venice reasoning_effort levels', () => {
+  const base = { model: 'deepseek-v4-1-flash', messages: [{ role: 'user', content: 'hi' }], thinking: { type: 'adaptive' } }
+  assert.equal(anthropicToOpenAI({ ...base, output_config: { effort: 'low' } }).reasoning_effort, 'none')
+  assert.equal(anthropicToOpenAI({ ...base, output_config: { effort: 'medium' } }).reasoning_effort, 'adaptive')
+  assert.equal(anthropicToOpenAI({ ...base, output_config: { effort: 'high' } }).reasoning_effort, 'high')
+  assert.equal(anthropicToOpenAI({ ...base, output_config: { effort: 'max' } }).reasoning_effort, 'high')
 })
 
 test('resolveAnthropicModel maps claude-* names to free Venice models by default and unwraps claude-venice-<hex>', () => {

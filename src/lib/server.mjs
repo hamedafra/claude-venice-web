@@ -401,13 +401,11 @@ async function sendChat(veniceRequest, { signal, images = [], temperature, topP,
     const errText = await response.text().catch(() => '')
     warn(`  ~ ${CHAT_PATH} returned HTTP ${response.status} for ${veniceRequest.modelId}, falling back to agent route: ${preview(errText, 120)}`)
   }
-  // On Venice's `agents/ad-hoc` route with emulated tools, thinking mode causes
-  // models (especially DeepSeek V4.1) to fire native function calls straight
-  // into Venice's server-side agent loop ("Tool not found") on >90% of turns,
-  // while `reasoningMode: 'disabled'` follows the JSON envelope cleanly on
-  // attempt 1 in a few seconds. Opt back in with VENICE_WEB_ADHOC_TOOL_REASONING=1.
+  // Respect the caller's chosen `reasoningMode` (from Claude Desktop's Effort
+  // slider or OpenAI `reasoning_effort`). Optional env override
+  // `VENICE_WEB_ADHOC_NO_REASONING=1` forces reasoning off on ad-hoc tools.
   const agentPayload =
-    emulatedTools && process.env.VENICE_WEB_ADHOC_TOOL_REASONING !== '1' && veniceRequest.reasoningMode !== 'disabled'
+    emulatedTools && process.env.VENICE_WEB_ADHOC_NO_REASONING === '1' && veniceRequest.reasoningMode !== 'disabled'
       ? { ...veniceRequest, reasoningMode: 'disabled' }
       : veniceRequest
   const response = await upstreamChat(agentPayload, INFERENCE_PATH, signal, images)
@@ -512,11 +510,11 @@ async function* openaiChunks(body, mapping, upstreamBody, signal, { mode = 'agen
     let formatRetries = 0
     const maxFormatRetries = isCredit ? 2 : 3
     // Sticky across retries: once reasoning is turned off for a turn (because
-    // of a Venice native tool loop, a dropped native call, or ad-hoc agent
-    // routing), never turn it back on for later retries in the same turn.
+    // of a Venice native tool loop or a dropped native call), never turn it
+    // back on for later retries in the same turn.
     let reasoningOff = Boolean(
       mapping.request.reasoningMode === 'disabled' ||
-        (mode === 'agent' && process.env.VENICE_WEB_ADHOC_TOOL_REASONING !== '1'),
+        (mode === 'agent' && process.env.VENICE_WEB_ADHOC_NO_REASONING === '1'),
     )
 
     for (;;) {
@@ -892,7 +890,7 @@ async function handleAnthropicMessages(req, res) {
   const names = [...mapping.toolNames]
   const aliasNote = requestedModel && requestedModel !== body.model ? ` (from ${requestedModel})` : ''
   log(
-    `-> [anthropic] ${body.model}${aliasNote} • ${body.messages?.length ?? 0} msgs • ${names.length} tools${names.length ? ` [${names.join(',')}]` : ''}${mapping.images.length ? ` • ${mapping.images.length} image(s)` : ''} • stream=${body.stream}`,
+    `-> [anthropic] ${body.model}${aliasNote} • reasoning=${mapping.request.reasoningMode} • ${body.messages?.length ?? 0} msgs • ${names.length} tools${names.length ? ` [${names.join(',')}]` : ''}${mapping.images.length ? ` • ${mapping.images.length} image(s)` : ''} • stream=${body.stream}`,
   )
 
   const abort = new AbortController()

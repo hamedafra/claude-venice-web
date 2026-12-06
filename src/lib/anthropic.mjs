@@ -22,28 +22,41 @@ const allowCreditClaude = () => process.env.VENICE_WEB_ANTHROPIC_ALLOW_CREDIT ==
  * Prefix used for `/v1/models` responses to Anthropic clients (such as Claude
  * Desktop Gateway). Claude Desktop filters `/v1/models` by `id` (requiring a
  * `claude-` prefix and dropping IDs containing third-party model family names
- * like `deepseek`, `glm`, `qwen`, `gemini`, `gpt`, etc.). Using a deterministic
- * hex suffix `claude-venice-<8 hex chars>` keeps every model visible in order
- * with its real `display_name` while remaining stable across list updates.
+ * like `deepseek`, `glm`, `qwen`, `gemini`, `gpt`, etc.), and unlocks the UI
+ * Effort/Thinking selector only for recognized Claude family patterns.
+ *
+ * - Reasoning-capable models use `claude-mythos-venice-<8 hex chars>`: matches
+ *   Claude Desktop's effort-capable pattern without colliding with any built-in
+ *   catalog entry (so the real `display_name` is preserved verbatim) and enables
+ *   Low / Medium / High / Extra / Max effort switching in the UI.
+ * - Non-reasoning models use `claude-venice-<8 hex chars>` (no fake slider).
  */
 export const ANTHROPIC_MODEL_PREFIX = 'claude-venice-'
+export const ANTHROPIC_REASONING_PREFIX = 'claude-mythos-venice-'
 const LEGACY_PREFIX = 'claude-venice--'
 
-export function toAnthropicModelId(veniceId) {
-  const hash = createHash('sha256').update(String(veniceId)).digest('hex').slice(0, 8)
-  return `${ANTHROPIC_MODEL_PREFIX}${hash}`
+function shortHash(veniceId) {
+  return createHash('sha256').update(String(veniceId)).digest('hex').slice(0, 8)
 }
 
-const ANTHROPIC_ID_MAP = new Map(
-  Object.keys(MODELS)
-    .filter((id) => id !== 'deepseek-v4-1-flash-free')
-    .map((id) => [toAnthropicModelId(id), id]),
-)
+export function toAnthropicModelId(veniceId) {
+  const prefix = MODELS[veniceId]?.reasoning ? ANTHROPIC_REASONING_PREFIX : ANTHROPIC_MODEL_PREFIX
+  return `${prefix}${shortHash(veniceId)}`
+}
+
+const ANTHROPIC_ID_MAP = new Map()
+for (const id of Object.keys(MODELS)) {
+  if (id === 'deepseek-v4-1-flash-free') continue
+  const hash = shortHash(id)
+  // Accept both prefixes so existing sessions keep working seamlessly.
+  ANTHROPIC_ID_MAP.set(`${ANTHROPIC_REASONING_PREFIX}${hash}`, id)
+  ANTHROPIC_ID_MAP.set(`${ANTHROPIC_MODEL_PREFIX}${hash}`, id)
+}
 
 /**
  * Builds an Anthropic-shaped `/v1/models` list exposing all active Venice models
- * with stable `claude-venice-<hex>` IDs (free models first, labeled `(free)`,
- * followed by credit models labeled `(credit)`).
+ * with stable `claude-mythos-venice-<hex>` / `claude-venice-<hex>` IDs (free
+ * models first, labeled `(free)`, followed by credit models labeled `(credit)`).
  */
 export function anthropicModelList() {
   const data = Object.entries(MODELS)
@@ -58,6 +71,8 @@ export function anthropicModelList() {
         name: displayName,
         created_at: '2026-01-01T00:00:00Z',
         context_length: model.context,
+        max_input_tokens: model.context,
+        supports_1m: model.context >= 1_000_000,
         credit: !!model.credit,
       }
     })
@@ -255,8 +270,18 @@ export function anthropicToOpenAI(body) {
   if (typeof body.top_p === 'number') openaiBody.top_p = body.top_p
   if (typeof body.max_tokens === 'number') openaiBody.max_tokens = body.max_tokens
 
-  if (body.thinking?.type === 'disabled') {
+  // Map Claude Desktop's Thinking / Effort controls onto Venice's 3-valued
+  // reasoningMode (`disabled` / `adaptive` / `enabled`):
+  // - `thinking.type === 'disabled'` or `output_config.effort === 'low'` -> `none` (disabled, fastest, zero ad-hoc loops)
+  // - `output_config.effort === 'medium'` -> `adaptive`
+  // - `output_config.effort` in `high`/`xhigh`/`max` -> `high` (enabled)
+  const effort = typeof body.output_config?.effort === 'string' ? body.output_config.effort.trim().toLowerCase() : ''
+  if (body.thinking?.type === 'disabled' || effort === 'low') {
     openaiBody.reasoning_effort = 'none'
+  } else if (effort === 'medium') {
+    openaiBody.reasoning_effort = 'adaptive'
+  } else if (effort === 'high' || effort === 'xhigh' || effort === 'max') {
+    openaiBody.reasoning_effort = 'high'
   } else if (body.thinking?.type === 'enabled') {
     openaiBody.reasoning_effort = 'high'
   } else if (body.thinking?.type === 'adaptive') {
