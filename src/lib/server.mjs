@@ -412,6 +412,22 @@ function requestChars(veniceRequest) {
  *   earlier conversation history.
  * - Image turns always use `INFERENCE_PATH` (multipart vision).
  */
+const AD_HOC_NO_NATIVE_NOTE =
+  ' Note: in this environment your native function list only exposes view_media — NEVER invoke client tools via native function calling (they return "Tool not found"); write them ONLY as plain-text JSON inside tool_calls.'
+
+function withAdHocToolGuard(veniceRequest) {
+  const msgs = veniceRequest.messages ?? []
+  const lastIdx = msgs.findLastIndex((m) => m.role === 'user')
+  if (lastIdx < 0) return veniceRequest
+  const target = msgs[lastIdx]
+  const parts = Array.isArray(target.content) ? target.content : []
+  const textIdx = parts.findLastIndex((p) => p?.type === 'output_text' && typeof p.text === 'string')
+  if (textIdx < 0 || parts[textIdx].text.includes('only exposes view_media')) return veniceRequest
+  const nextParts = parts.map((p, i) => (i === textIdx ? { ...p, text: p.text + AD_HOC_NO_NATIVE_NOTE } : p))
+  const nextMsgs = msgs.map((m, i) => (i === lastIdx ? { ...m, content: nextParts } : m))
+  return { ...veniceRequest, messages: nextMsgs }
+}
+
 async function sendChat(veniceRequest, { signal, images = [], temperature, topP, emulatedTools = false } = {}) {
   const useAdHocForContext =
     !images.length && AD_HOC_NATIVE_MODELS.has(veniceRequest.modelId) && requestChars(veniceRequest) > PLAIN_CHAT_MAX_CHARS
@@ -428,10 +444,10 @@ async function sendChat(veniceRequest, { signal, images = [], temperature, topP,
   // Respect the caller's chosen `reasoningMode` (from Claude Desktop's Effort
   // slider or OpenAI `reasoning_effort`). Optional env override
   // `VENICE_WEB_ADHOC_NO_REASONING=1` forces reasoning off on ad-hoc tools.
-  const agentPayload =
-    emulatedTools && process.env.VENICE_WEB_ADHOC_NO_REASONING === '1' && veniceRequest.reasoningMode !== 'disabled'
-      ? { ...veniceRequest, reasoningMode: 'disabled' }
-      : veniceRequest
+  let agentPayload = emulatedTools ? withAdHocToolGuard(veniceRequest) : veniceRequest
+  if (emulatedTools && process.env.VENICE_WEB_ADHOC_NO_REASONING === '1' && agentPayload.reasoningMode !== 'disabled') {
+    agentPayload = { ...agentPayload, reasoningMode: 'disabled' }
+  }
   const response = await upstreamChat(agentPayload, INFERENCE_PATH, signal, images)
   return { response, mode: 'agent' }
 }
