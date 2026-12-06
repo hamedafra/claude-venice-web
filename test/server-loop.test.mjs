@@ -269,3 +269,20 @@ test('stripToolMarkup removes Venice <system_warning> blocks and stray </think> 
   const dirty = 'در حال نوشتن\n<system_warning>Malformed tool call: bad JSON</system_warning>\n</think>\nتمام شد'
   assert.equal(stripToolMarkup(dirty), 'در حال نوشتن\n\nتمام شد')
 })
+
+test('collectStream stops runaway reasoning on buffered ad-hoc tool streams', async () => {
+  const events = [
+    { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning' } },
+    { type: 'response.output_text.delta', output_index: 0, delta: 'a'.repeat(50) },
+    { type: 'response.output_text.delta', output_index: 0, delta: 'b'.repeat(60) },
+    ...message(1, '{"content":"late","status":"done","tool_calls":[]}'),
+  ]
+  const { body, wasCancelled } = sse(events, { close: false })
+  const state = await drain(
+    collectStream(body, mapping, chunk, { stopServerLoop: true, bufferReasoning: true, maxReasoningChars: 100 }),
+  )
+  assert.equal(state.serverLoop, true)
+  assert.equal(state.runawayReasoning, true)
+  assert.deepEqual(state.chunks, [])
+  assert.equal(wasCancelled(), true)
+})

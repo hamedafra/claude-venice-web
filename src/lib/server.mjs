@@ -123,9 +123,15 @@ function modelList() {
  * sets `serverLoop` (see the comment in `apply`).
  * @returns {AsyncGenerator<object, {text: string, answer: string, reasoning: string, terminal: boolean, chunks: object[], steps: Set<string>, nativeTools: Set<string>, serverLoop: boolean}>}
  */
-export async function* collectStream(upstreamBody, mapping, chunk, { stopServerLoop = false, bufferReasoning = false } = {}) {
+export async function* collectStream(
+  upstreamBody,
+  mapping,
+  chunk,
+  { stopServerLoop = false, bufferReasoning = false, maxReasoningChars = 12_000, maxReasoningMs = 25_000 } = {},
+) {
   const reader = upstreamBody.getReader()
   const stream = sseReader()
+  const startedAt = Date.now()
   const state = {
     text: '',
     answer: '',
@@ -135,6 +141,7 @@ export async function* collectStream(upstreamBody, mapping, chunk, { stopServerL
     steps: new Set(),
     nativeTools: new Set(),
     serverLoop: false,
+    runawayReasoning: false,
     events: {},
   }
   const itemTypes = new Map()
@@ -186,10 +193,22 @@ export async function* collectStream(upstreamBody, mapping, chunk, { stopServerL
         return STOP
       }
     }
+    const checkRunawayReasoning = () => {
+      if (!stopServerLoop || !mapping.emulatedTools || !bufferReasoning || state.text.length > 0) return false
+      if (state.reasoning.length > maxReasoningChars || Date.now() - startedAt > maxReasoningMs) {
+        state.serverLoop = true
+        state.runawayReasoning = true
+        state.terminal = true
+        state.chunks.length = 0
+        return true
+      }
+      return false
+    }
     if (event.type === 'response.output_text.delta') {
       const delta = event.delta ?? ''
       if (itemTypes.get(event.output_index) === 'reasoning') {
         state.reasoning += delta
+        if (checkRunawayReasoning()) return STOP
         const out = chunk({ reasoning_content: delta })
         if (bufferReasoning) {
           if (out) state.chunks.push(out)
@@ -205,6 +224,7 @@ export async function* collectStream(upstreamBody, mapping, chunk, { stopServerL
     }
     if (/^response\.(reasoning_text|reasoning_summary_text)\.delta$/.test(event.type)) {
       state.reasoning += event.delta ?? ''
+      if (checkRunawayReasoning()) return STOP
       const out = chunk({ reasoning_content: event.delta ?? '' })
       if (bufferReasoning) {
         if (out) state.chunks.push(out)
@@ -496,7 +516,11 @@ async function* openaiChunks(body, mapping, upstreamBody, signal, { mode = 'agen
         text,
       )
       if (collected.serverLoop) {
-        log(`  ~ venice tool loop stopped after ${collected.steps.size} steps (native calls: ${[...collected.nativeTools].join(', ') || '?'})`)
+        if (collected.runawayReasoning) {
+          log(`  ~ venice ad-hoc reasoning stalled (${collected.reasoning.length} chars, no reply text), stopping`)
+        } else {
+          log(`  ~ venice tool loop stopped after ${collected.steps.size} steps (native calls: ${[...collected.nativeTools].join(', ') || '?'})`)
+        }
         return serverLoopMessage()
       }
       const parsed = parseToolReply(text)
