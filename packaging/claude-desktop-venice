@@ -1,0 +1,42 @@
+#!/bin/zsh
+# Launch an isolated second instance of Claude Desktop on macOS for Third-Party Inference (Gateway).
+# Never kills or touches your main Claude Desktop instance or ~/Library/Application Support/Claude.
+
+set -euo pipefail
+
+BASE="${CLAUDE_DESKTOP_VENICE_HOME:-$HOME/.claude-desktop-venice}"
+CLI_BASE="${CLAUDE_VENICE_HOME:-$HOME/.claude-venice}"
+mkdir -p "$BASE/user-data" "$BASE/cache" "$BASE/data" "$BASE/state" "$BASE/xdg-config" "$BASE/tmp" "$CLI_BASE/config"
+
+unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN \
+      CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
+
+export CLAUDE_CONFIG_DIR="$CLI_BASE/config"
+export XDG_CONFIG_HOME="$BASE/xdg-config"
+export XDG_CACHE_HOME="$BASE/cache"
+export XDG_DATA_HOME="$BASE/data"
+export XDG_STATE_HOME="$BASE/state"
+export CLAUDE_CODE_TMPDIR="$BASE/tmp"
+
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export DISABLE_TELEMETRY=1
+export DISABLE_ERROR_REPORTING=1
+export DISABLE_AUTOUPDATER=1
+export CLAUDE_CODE_ATTRIBUTION_HEADER=0
+
+export ANTHROPIC_BASE_URL="${VENICE_CLAUDE_BASE_URL:-http://127.0.0.1:3456}"
+export ANTHROPIC_AUTH_TOKEN="${VENICE_CLAUDE_TOKEN:-venice-web-local}"
+
+nohup perl -e '
+  if (fork()) { exit }
+  use POSIX;
+  POSIX::setsid();
+  if (fork()) { exit }
+  exec @ARGV or die "exec: $!";
+' /Applications/Claude.app/Contents/MacOS/Claude \
+  --user-data-dir="$BASE/user-data" \
+  "$@" >"$BASE/desktop.log" 2>&1 </dev/null &
+disown
+
+echo "Launched isolated Claude Desktop (user-data: $BASE/user-data)"
+echo "Log: $BASE/desktop.log"

@@ -1,0 +1,34 @@
+#!/bin/zsh
+# Isolated Claude Code CLI instance backed by claude-venice-web (Anthropic /v1/messages).
+# Completely separated from ~/.claude, ~/.claude.json, and your main Claude account/keychain.
+
+set -euo pipefail
+
+BASE="${CLAUDE_VENICE_HOME:-$HOME/.claude-venice}"
+mkdir -p "$BASE/config" "$BASE/cache" "$BASE/data" "$BASE/state" "$BASE/xdg-config" "$BASE/tmp"
+
+if [ ! -f "$BASE/config/.claude.json" ]; then
+  printf '{\n  "hasCompletedOnboarding": true\n}\n' > "$BASE/config/.claude.json"
+fi
+
+unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN \
+      CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
+
+export CLAUDE_CONFIG_DIR="$BASE/config"
+export XDG_CONFIG_HOME="$BASE/xdg-config"
+export XDG_CACHE_HOME="$BASE/cache"
+export XDG_DATA_HOME="$BASE/data"
+export XDG_STATE_HOME="$BASE/state"
+export CLAUDE_CODE_TMPDIR="$BASE/tmp"
+
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export DISABLE_TELEMETRY=1
+export DISABLE_ERROR_REPORTING=1
+export DISABLE_AUTOUPDATER=1
+export CLAUDE_CODE_ATTRIBUTION_HEADER=0
+
+export ANTHROPIC_BASE_URL="${VENICE_CLAUDE_BASE_URL:-http://127.0.0.1:3456}"
+export ANTHROPIC_AUTH_TOKEN="${VENICE_CLAUDE_TOKEN:-venice-web-local}"
+
+CLAUDE_BIN="${CLAUDE_BIN:-$(command -v claude)}"
+exec "$CLAUDE_BIN" "$@"
