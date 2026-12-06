@@ -1,13 +1,14 @@
 {
-  "name": "opencode-venice-web",
+  "name": "claude-venice-web",
   "version": "0.1.4",
-  "description": "Turn your venice.ai web subscription into a local OpenAI-compatible endpoint, so OpenCode (and any other agent) can use the unlimited web models without spending API credits.",
+  "description": "Use your venice.ai web subscription from Claude Code CLI and Claude Desktop (Gateway) via a local Anthropic Messages API proxy, without touching your main Claude account or spending API credits.",
   "keywords": [
-    "opencode",
-    "opencode-plugin",
+    "claude",
+    "claude-code",
+    "claude-desktop",
+    "anthropic",
     "venice",
     "venice.ai",
-    "openai-compatible",
     "proxy",
     "unlimited"
   ],
@@ -41,6 +42,6 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/CanArslanDev/opencode-venice-web.git"
+    "url": "https://github.com/hamedafra/claude-venice-web.git"
   }
 }
