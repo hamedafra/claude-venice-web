@@ -40,8 +40,10 @@ function shortHash(veniceId) {
 }
 
 export function toAnthropicModelId(veniceId) {
-  const prefix = MODELS[veniceId]?.reasoning ? ANTHROPIC_REASONING_PREFIX : ANTHROPIC_MODEL_PREFIX
-  return `${prefix}${shortHash(veniceId)}`
+  const model = MODELS[veniceId]
+  const prefix = model?.reasoning ? ANTHROPIC_REASONING_PREFIX : ANTHROPIC_MODEL_PREFIX
+  const suffix = model?.context >= 1_000_000 ? '[1m]' : ''
+  return `${prefix}${shortHash(veniceId)}${suffix}`
 }
 
 const ANTHROPIC_ID_MAP = new Map()
@@ -90,7 +92,7 @@ export function anthropicModelList() {
  *   to free Venice models unless `VENICE_WEB_ANTHROPIC_ALLOW_CREDIT=1`
  */
 export function resolveAnthropicModel(requested) {
-  const raw = String(requested ?? '').trim()
+  const raw = String(requested ?? '').trim().replace(/\[1m\]$/i, '')
   if (!raw) return defaultMainModel()
 
   const mapped = ANTHROPIC_ID_MAP.get(raw)
