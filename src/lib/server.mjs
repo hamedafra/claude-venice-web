@@ -376,9 +376,13 @@ export async function* collectPlainChatStream(upstreamBody, mapping, chunk) {
 
 /**
  * Models that `/api/inference/chat/agents/ad-hoc` serves natively (without
- * silent fallback) with full 524K–1M context. Venice's plain `/api/inference/chat`
- * route silently drops older prompt messages on large requests (~25 KB+), so
- * large-context requests for these models automatically use `INFERENCE_PATH`.
+ * silent fallback) with full 524K–1M context. Measured live: Venice's plain
+ * `/api/inference/chat` route preserves full systemPrompt + history up to
+ * ~145 KB (and starts dropping older prompt turns past ~150–175 KB), with ZERO
+ * Venice server-side agent loop (zero "Tool not found"), no injected Venice
+ * system prompt, and clean full-reasoning tool calls. So requests up to 135 KB
+ * stay on `/api/inference/chat`, and only very long sessions (>135 KB) on
+ * ad-hoc-native models spill over to `INFERENCE_PATH` for the 524K–1M window.
  */
 const AD_HOC_NATIVE_MODELS = new Set([
   'deepseek-v4-1-flash',
@@ -386,7 +390,7 @@ const AD_HOC_NATIVE_MODELS = new Set([
   'deepseek-v4-1-flash-uncensored',
   'deepseek-v4-1-flash-free',
 ])
-const PLAIN_CHAT_MAX_CHARS = 24_000
+const PLAIN_CHAT_MAX_CHARS = 135_000
 
 function requestChars(veniceRequest) {
   let total = (veniceRequest.systemPrompt?.instructions ?? '').length
@@ -913,8 +917,9 @@ async function handleAnthropicMessages(req, res) {
 
   const names = [...mapping.toolNames]
   const aliasNote = requestedModel && requestedModel !== body.model ? ` (from ${requestedModel})` : ''
+  const charsKB = Math.round(requestChars(mapping.request) / 1024)
   log(
-    `-> [anthropic] ${body.model}${aliasNote} • reasoning=${mapping.request.reasoningMode} • ${body.messages?.length ?? 0} msgs • ${names.length} tools${names.length ? ` [${names.join(',')}]` : ''}${mapping.images.length ? ` • ${mapping.images.length} image(s)` : ''} • stream=${body.stream}`,
+    `-> [anthropic] ${body.model}${aliasNote} • ${charsKB}KB • reasoning=${mapping.request.reasoningMode} • ${body.messages?.length ?? 0} msgs • ${names.length} tools${names.length ? ` [${names.join(',')}]` : ''}${mapping.images.length ? ` • ${mapping.images.length} image(s)` : ''} • stream=${body.stream}`,
   )
 
   const abort = new AbortController()
