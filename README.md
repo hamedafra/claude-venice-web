@@ -40,6 +40,7 @@ Claude Code / Claude Desktop ──HTTP──> 127.0.0.1:3456 ──HTTPS + sess
 git clone https://github.com/hamedafra/claude-venice-web.git
 cd claude-venice-web
 node src/login.mjs        # reads the venice.ai __client cookie from Brave/Chrome/Edge/Chromium
+node src/sync.mjs         # writes per-model autoCompactWindow limits to ~/.claude-venice/config/settings.json
 node src/proxy.mjs        # listens on http://127.0.0.1:3456
 ```
 

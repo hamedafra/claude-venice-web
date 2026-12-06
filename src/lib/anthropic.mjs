@@ -42,7 +42,11 @@ function shortHash(veniceId) {
 export function toAnthropicModelId(veniceId) {
   const model = MODELS[veniceId]
   const prefix = model?.reasoning ? ANTHROPIC_REASONING_PREFIX : ANTHROPIC_MODEL_PREFIX
-  const suffix = model?.context >= 1_000_000 ? '[1m]' : ''
+  // Claude Desktop only knows two context windows: 200K (default) and 1M (`[1m]`).
+  // Tag every model above 200K with `[1m]` so Claude doesn't prematurely compact at
+  // 167K; `src/sync.mjs` writes exact per-model `autoCompactWindow` limits into
+  // `~/.claude-venice/config/settings.json` (e.g. 524288 for Uncensored, 262144 for Qwen).
+  const suffix = model?.context > 200_000 ? '[1m]' : ''
   return `${prefix}${shortHash(veniceId)}${suffix}`
 }
 

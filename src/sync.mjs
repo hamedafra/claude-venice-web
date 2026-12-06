@@ -1,18 +1,18 @@
 #!/usr/bin/env node
 /**
- * venice-web sync - writes the `venice-web` provider into an OpenCode config
- * file, pointing it at the local proxy. Existing settings are preserved.
+ * claude-venice-web sync - writes per-model `autoCompactWindow` limits for all
+ * Venice web models into the isolated Claude config (`~/.claude-venice/config/settings.json`)
+ * without touching your main `~/.claude/settings.json`.
  *
- *   node src/sync.mjs                 # add/update the provider
- *   node src/sync.mjs --default       # also make it the default + small model
- *   node src/sync.mjs --remove        # remove provider (and default if ours)
- *   node src/sync.mjs --config <path> # target another config file
+ *   node src/sync.mjs                       # write/update isolated Claude settings
+ *   node src/sync.mjs --remove              # remove our modelSettings entries
+ *   node src/sync.mjs --config <path>       # target another settings.json file
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { port, providerID } from './lib/config.mjs'
-import { DEFAULT_MODEL, DEFAULT_SMALL_MODEL, MODELS } from './lib/models.mjs'
+import { toAnthropicModelId } from './lib/anthropic.mjs'
+import { MODELS } from './lib/models.mjs'
 import { log, warn } from './lib/log.mjs'
 
 const args = process.argv.slice(2)
@@ -21,59 +21,44 @@ const flag = (name, fallback) => {
   return index >= 0 ? args[index + 1] : fallback
 }
 
-const configPath = path.resolve(
-  flag('config') ?? process.env.OPENCODE_CONFIG ?? path.join(os.homedir(), '.config', 'opencode', 'opencode.json'),
-)
+const defaultClaudeVeniceHome = process.env.CLAUDE_VENICE_HOME || path.join(os.homedir(), '.claude-venice')
+const configPath = path.resolve(flag('config') ?? path.join(defaultClaudeVeniceHome, 'config', 'settings.json'))
 
 const config = existsSync(configPath) ? JSON.parse(readFileSync(configPath, 'utf8')) : {}
 
-const creditProviderID = `${providerID}-credit`
+const canonicalKeys = new Set()
+const modelEntries = Object.entries(MODELS).filter(([id]) => id !== 'deepseek-v4-1-flash-free')
+for (const [id] of modelEntries) {
+  canonicalKeys.add(toAnthropicModelId(id).replace(/\[1m\]$/i, ''))
+  canonicalKeys.add(id)
+}
 
 if (args.includes('--remove')) {
-  delete config.provider?.[providerID]
-  delete config.provider?.[creditProviderID]
-  if (String(config.model ?? '').startsWith(`${providerID}/`) || String(config.model ?? '').startsWith(`${creditProviderID}/`)) {
-    delete config.model
-  }
-  if (String(config.small_model ?? '').startsWith(`${providerID}/`) || String(config.small_model ?? '').startsWith(`${creditProviderID}/`)) {
-    delete config.small_model
+  if (config.modelSettings && typeof config.modelSettings === 'object') {
+    for (const key of canonicalKeys) delete config.modelSettings[key]
+    if (Object.keys(config.modelSettings).length === 0) delete config.modelSettings
   }
 } else {
-  const buildModels = (entries) =>
-    Object.fromEntries(
-      entries.map(([id, model]) => [
-        id,
-        {
-          name: model.name,
-          tool_call: true,
-          reasoning: model.reasoning,
-          // without image input OpenCode refuses to send an attached picture
-          ...(model.vision ? { attachment: true, modalities: { input: ['text', 'image'], output: ['text'] } } : {}),
-          limit: { context: model.context, output: model.output },
-        },
-      ]),
-    )
-
-  const freeEntries = Object.entries(MODELS).filter(([, model]) => !model.credit)
-  const creditEntries = Object.entries(MODELS).filter(([, model]) => model.credit)
-
-  config.$schema ??= 'https://opencode.ai/config.json'
-  config.provider ??= {}
-  config.provider[providerID] = {
-    name: 'Venice Web',
-    npm: '@ai-sdk/openai-compatible',
-    options: { baseURL: `http://127.0.0.1:${port}/v1`, apiKey: providerID },
-    models: buildModels(freeEntries),
+  config.env = {
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    DISABLE_TELEMETRY: '1',
+    DISABLE_ERROR_REPORTING: '1',
+    DISABLE_AUTOUPDATER: '1',
+    CLAUDE_CODE_ATTRIBUTION_HEADER: '0',
+    ...(config.env ?? {}),
   }
-  config.provider[creditProviderID] = {
-    name: 'Venice Web - Credit',
-    npm: '@ai-sdk/openai-compatible',
-    options: { baseURL: `http://127.0.0.1:${port}/v1`, apiKey: providerID },
-    models: buildModels(creditEntries),
-  }
-  if (args.includes('--default')) {
-    config.model = `${providerID}/${DEFAULT_MODEL}`
-    config.small_model = `${providerID}/${DEFAULT_SMALL_MODEL}`
+  config.modelSettings = { ...(config.modelSettings ?? {}) }
+  for (const [id, model] of modelEntries) {
+    const canonicalGatewayId = toAnthropicModelId(id).replace(/\[1m\]$/i, '')
+    // Claude enforces a minimum of 100,000 tokens for `autoCompactWindow`; models
+    // with >= 1M context use `"auto"` (the full 1M window).
+    const autoCompactWindow = model.context >= 1_000_000 ? 'auto' : Math.max(100_000, model.context)
+    for (const key of [canonicalGatewayId, id]) {
+      config.modelSettings[key] = {
+        ...(config.modelSettings[key] ?? {}),
+        autoCompactWindow,
+      }
+    }
   }
 }
 
@@ -82,7 +67,8 @@ const tmp = `${configPath}.tmp`
 writeFileSync(tmp, `${JSON.stringify(config, null, 2)}\n`)
 renameSync(tmp, configPath)
 
-const count = Object.keys(MODELS).length
-log(`updated ${configPath} - provider "${providerID}" with ${count} models`)
-if (args.includes('--default')) log(`default model: ${providerID}/${DEFAULT_MODEL}`)
-if (args.includes('--remove')) warn(`provider "${providerID}" removed`)
+if (args.includes('--remove')) {
+  warn(`removed Venice modelSettings from ${configPath}`)
+} else {
+  log(`updated ${configPath} - synced autoCompactWindow for ${modelEntries.length} models`)
+}
