@@ -105,7 +105,19 @@ One-time setup inside the isolated Claude Desktop window:
 | **Qwen 3.8 27B (free)** | `qwen-3-8-27b` | 262K | Strong reasoning under 135 KB |
 | **GLM 5.2 (free)** | `zai-org-glm-5.2` | 1M | Strong reasoning under 135 KB |
 
-All 25 free models and 97 `(credit)` models are listed in [`src/lib/models.mjs`](src/lib/models.mjs).
+All 25 free models (sorted strongest-first) and 97 `(credit)` models are listed in [`src/lib/models.mjs`](src/lib/models.mjs).
+
+### Updating models when Venice adds new ones
+
+Fetch the latest live catalogue directly from Venice (free models sorted strongest-first, then credit models) and update your isolated Claude settings in one step:
+
+```sh
+node src/update-models.mjs && node src/sync.mjs
+# preview changes without writing:
+node src/update-models.mjs --dry-run
+```
+
+Then restart `node src/proxy.mjs` (and in Claude Desktop, click **Open → Save** on the Gateway banner or reopen `claude-desktop-venice`).
 
 ---
 
