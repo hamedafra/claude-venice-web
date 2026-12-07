@@ -119,25 +119,6 @@ node src/update-models.mjs --dry-run
 
 Then restart `node src/proxy.mjs` (and in Claude Desktop, click **Open → Save** on the Gateway banner or reopen `claude-desktop-venice`).
 
-### Optional: Add local LAN models (Basalt / llama.cpp) alongside Venice
-
-Create `~/.claude-venice/local-upstreams.json` (kept outside git) to expose any local Anthropic/OpenAI-compatible server right at the top of your Claude Desktop & `claude-venice` model picker with native `/v1/messages` pass-through (zero emulation, native tools & thinking):
-
-```json
-[
-  {
-    "id": "pc-local",
-    "label": "PC Local",
-    "baseUrl": "http://192.168.1.50:8080",
-    "apiKey": "none",
-    "context": 524288,
-    "reasoning": true
-  }
-]
-```
-
-Loaded models are discovered automatically from `<baseUrl>/v1/models` (offline servers are skipped silently within 1.5 s). Run `node src/sync.mjs` to sync their `autoCompactWindow` too.
-
 ---
 
 ## Endpoints

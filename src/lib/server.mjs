@@ -32,7 +32,6 @@ import {
 } from './emulate.mjs'
 import { MODELS } from './models.mjs'
 import { anthropicModelList, anthropicToOpenAI, openaiChunksToAnthropicMessage, openaiChunksToAnthropicSSE, sseFrame } from './anthropic.mjs'
-import { discoverLocalModels, forwardLocalJson, localModelRows, resetLocalCache, resolveLocalTarget } from './local.mjs'
 import { debugRaw, log, preview, warn } from './log.mjs'
 import { deepStripNulls, repairJsonControlChars } from './sanitize.mjs'
 import { AGENT_IMAGE_PATH, CHAT_PATH, INFERENCE_PATH, SignInError, loadSession, resetSessionCache, upstreamChat } from './venice.mjs'
@@ -811,21 +810,6 @@ async function handleImageEdits(req, res) {
 
 async function handleChat(req, res) {
   const body = await readJson(req)
-  const localTarget = await resolveLocalTarget(body.model)
-  if (localTarget) {
-    log(
-      `-> [local] ${localTarget.realModelId} (${localTarget.upstream.label}) • ${body.messages?.length ?? 0} msgs • ${body.tools?.length ?? 0} tools • stream=${body.stream !== false}`,
-    )
-    try {
-      return await forwardLocalJson(req, res, {
-        url: `${localTarget.upstream.baseUrl}/v1/chat/completions`,
-        apiKey: localTarget.upstream.apiKey,
-        body: { ...body, model: localTarget.realModelId },
-      })
-    } catch (error) {
-      return openaiError(res, 502, error.message)
-    }
-  }
   const mapping = toVeniceRequest(body)
 
   // Venice rejects null bytes ("String must not contain null bytes", HTTP 400)
@@ -932,26 +916,6 @@ async function handleChat(req, res) {
 /** `POST /v1/messages/count_tokens` (Anthropic shape). */
 async function handleAnthropicCountTokens(req, res) {
   const body = await readJson(req)
-  const localTarget = await resolveLocalTarget(body?.model)
-  if (localTarget) {
-    try {
-      const upstream = await fetch(`${localTarget.upstream.baseUrl}/v1/messages/count_tokens`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'anthropic-version': String(req.headers['anthropic-version'] || '2023-06-01'),
-        },
-        body: JSON.stringify({ ...body, model: localTarget.realModelId }),
-        signal: AbortSignal.timeout(5000),
-      })
-      if (upstream.ok) {
-        const data = await upstream.json()
-        if (typeof data?.input_tokens === 'number') return json(res, 200, data)
-      }
-    } catch {
-      /* fall back to local token estimate */
-    }
-  }
   return json(res, 200, { input_tokens: countTokens(JSON.stringify(body ?? {})) })
 }
 
@@ -959,26 +923,6 @@ async function handleAnthropicCountTokens(req, res) {
 async function handleAnthropicMessages(req, res) {
   const rawBody = await readJson(req)
   const requestedModel = String(rawBody.model ?? '')
-  const localTarget = await resolveLocalTarget(requestedModel)
-  if (localTarget) {
-    const forwardBody = { ...rawBody, model: localTarget.realModelId }
-    const effort = typeof forwardBody.output_config?.effort === 'string' ? forwardBody.output_config.effort.trim().toLowerCase() : ''
-    if (effort === 'low') forwardBody.thinking = { type: 'disabled' }
-    log(
-      `-> [anthropic/local] ${localTarget.realModelId} (${localTarget.upstream.label}) • effort=${effort || 'default'} • ${forwardBody.messages?.length ?? 0} msgs • ${forwardBody.tools?.length ?? 0} tools • stream=${forwardBody.stream === true}`,
-    )
-    try {
-      return await forwardLocalJson(req, res, {
-        url: `${localTarget.upstream.baseUrl}/v1/messages`,
-        apiKey: localTarget.upstream.apiKey,
-        body: forwardBody,
-        anthropicVersion: String(req.headers['anthropic-version'] || '2023-06-01'),
-        anthropicBeta: req.headers['anthropic-beta'] ? String(req.headers['anthropic-beta']) : undefined,
-      })
-    } catch (error) {
-      return anthropicError(res, 502, error.message, 'api_error')
-    }
-  }
   const body = anthropicToOpenAI(rawBody)
   const mapping = toVeniceRequest(body)
 
@@ -1076,15 +1020,7 @@ export function createServer() {
             req.headers['x-api-key'] ||
             /anthropic|claude/i.test(String(req.headers['user-agent'] ?? '')),
         )
-        const baseList = isAnthropicClient ? anthropicModelList() : modelList()
-        const locals = await discoverLocalModels()
-        if (locals.length) {
-          const rows = localModelRows(locals, { anthropic: isAnthropicClient })
-          baseList.data = [...rows, ...baseList.data]
-          if ('first_id' in baseList) baseList.first_id = baseList.data[0]?.id ?? null
-          if ('last_id' in baseList) baseList.last_id = baseList.data[baseList.data.length - 1]?.id ?? null
-        }
-        return json(res, 200, baseList)
+        return json(res, 200, isAnthropicClient ? anthropicModelList() : modelList())
       }
 
       if (req.method === 'POST' && url.pathname.endsWith('/images/generations')) {
@@ -1109,7 +1045,6 @@ export function createServer() {
 
       if (req.method === 'POST' && url.pathname === '/reload') {
         resetSessionCache()
-        resetLocalCache()
         const session = await loadSession({ force: true })
         return json(res, 200, { ok: true, account: session.email ?? null })
       }

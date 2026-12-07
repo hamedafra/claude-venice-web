@@ -12,7 +12,6 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import path from 'node:path'
 import os from 'node:os'
 import { toAnthropicModelId } from './lib/anthropic.mjs'
-import { discoverLocalModels } from './lib/local.mjs'
 import { MODELS } from './lib/models.mjs'
 import { log, warn } from './lib/log.mjs'
 
@@ -61,17 +60,6 @@ if (args.includes('--remove')) {
       }
     }
   }
-  const localEntries = await discoverLocalModels({ force: true })
-  for (const entry of localEntries) {
-    const canonicalLocalId = entry.anthropicId.replace(/\[1m\]$/i, '')
-    const autoCompactWindow = entry.context >= 1_000_000 ? 'auto' : Math.max(100_000, entry.context)
-    for (const key of [canonicalLocalId, entry.realModelId]) {
-      config.modelSettings[key] = {
-        ...(config.modelSettings[key] ?? {}),
-        autoCompactWindow,
-      }
-    }
-  }
 }
 
 mkdirSync(path.dirname(configPath), { recursive: true })
@@ -82,6 +70,5 @@ renameSync(tmp, configPath)
 if (args.includes('--remove')) {
   warn(`removed Venice modelSettings from ${configPath}`)
 } else {
-  const localCount = (await discoverLocalModels()).length
-  log(`updated ${configPath} - synced autoCompactWindow for ${modelEntries.length} Venice + ${localCount} local models`)
+  log(`updated ${configPath} - synced autoCompactWindow for ${modelEntries.length} models`)
 }
