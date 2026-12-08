@@ -10,7 +10,19 @@
  */
 import { randomUUID } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
-import { apiBase, debug, dumpFile, host, judgeEnabled, judgeModel, judgeTimeoutMs, port, providerID } from './config.mjs'
+import {
+  apiBase,
+  debug,
+  dumpFile,
+  host,
+  judgeEnabled,
+  judgeModel,
+  judgeTimeoutMs,
+  port,
+  providerID,
+  streamIdleTimeoutMs,
+  streamMaxMs,
+} from './config.mjs'
 import {
   applyFallback,
   buildJudgeRequest,
@@ -113,6 +125,21 @@ function modelList() {
   }
 }
 
+/** Reads one chunk from a stream reader with a hard wait ceiling (ms). */
+function readWithTimeout(reader, ms) {
+  if (!(ms > 0) || !Number.isFinite(ms)) return reader.read().then((result) => ({ ...result, timeout: false }))
+  let timer
+  const readPromise = reader.read()
+  // Prevent unhandled rejection if the reader errors after the timeout cancels it.
+  readPromise.catch(() => {})
+  return Promise.race([
+    readPromise.then((result) => ({ ...result, timeout: false })),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ value: undefined, done: false, timeout: true }), ms)
+    }),
+  ]).finally(() => clearTimeout(timer))
+}
+
 /**
  * Reads an upstream stream to completion, yielding deltas that are safe to
  * forward while it runs: reasoning always, content only when tools are not
@@ -121,17 +148,26 @@ function modelList() {
  * The returned generator resolves to the collected state. With `stopServerLoop`
  * it stops early when Venice's own agent loop runs past `SERVER_LOOP_STEPS` and
  * sets `serverLoop` (see the comment in `apply`).
- * @returns {AsyncGenerator<object, {text: string, answer: string, reasoning: string, terminal: boolean, chunks: object[], steps: Set<string>, nativeTools: Set<string>, serverLoop: boolean}>}
+ * @returns {AsyncGenerator<object, {text: string, answer: string, reasoning: string, terminal: boolean, chunks: object[], steps: Set<string>, nativeTools: Set<string>, serverLoop: boolean, stalled: boolean, stalledReason: string}>}
  */
 export async function* collectStream(
   upstreamBody,
   mapping,
   chunk,
-  { stopServerLoop = false, bufferReasoning = false, maxReasoningChars = 12_000, maxReasoningMs = 25_000 } = {},
+  {
+    stopServerLoop = false,
+    bufferReasoning = false,
+    maxReasoningChars = 12_000,
+    maxReasoningMs = 25_000,
+    idleTimeoutMs = streamIdleTimeoutMs,
+    maxStreamMs = streamMaxMs,
+    maxTextChars = 200_000,
+  } = {},
 ) {
   const reader = upstreamBody.getReader()
   const stream = sseReader()
   const startedAt = Date.now()
+  let lastProgressAt = startedAt
   const state = {
     text: '',
     answer: '',
@@ -142,6 +178,8 @@ export async function* collectStream(
     nativeTools: new Set(),
     serverLoop: false,
     runawayReasoning: false,
+    stalled: false,
+    stalledReason: '',
     events: {},
   }
   const itemTypes = new Map()
@@ -206,6 +244,7 @@ export async function* collectStream(
     }
     if (event.type === 'response.output_text.delta') {
       const delta = event.delta ?? ''
+      if (delta) lastProgressAt = Date.now()
       if (itemTypes.get(event.output_index) === 'reasoning') {
         state.reasoning += delta
         if (checkRunawayReasoning()) return STOP
@@ -216,30 +255,96 @@ export async function* collectStream(
         }
         return out
       }
-      if (mapping.emulatedTools) state.text += delta
-      else {
+      if (mapping.emulatedTools) {
+        state.text += delta
+        if (stopServerLoop && maxTextChars > 0 && state.text.length > maxTextChars) {
+          state.stalled = true
+          state.stalledReason = `output exceeded ${maxTextChars} chars`
+          return STOP
+        }
+      } else {
         state.answer += delta
         return chunk({ content: delta })
       }
     }
     if (/^response\.(reasoning_text|reasoning_summary_text)\.delta$/.test(event.type)) {
-      state.reasoning += event.delta ?? ''
+      const delta = event.delta ?? ''
+      if (delta) lastProgressAt = Date.now()
+      state.reasoning += delta
       if (checkRunawayReasoning()) return STOP
-      const out = chunk({ reasoning_content: event.delta ?? '' })
+      const out = chunk({ reasoning_content: delta })
       if (bufferReasoning) {
         if (out) state.chunks.push(out)
         return null
       }
       return out
     }
-    if (event.type === 'response.completed') state.terminal = true
+    if (event.type === 'response.completed') {
+      lastProgressAt = Date.now()
+      state.terminal = true
+    }
     if (event.type === 'response.incomplete') throw new Error('Venice generation was incomplete')
     return null
   }
 
+  const nextDeadline = () => {
+    const now = Date.now()
+    let waitMs = Infinity
+    let reason = ''
+    const waitingForAnswer = stopServerLoop && mapping.emulatedTools && bufferReasoning && state.text.length === 0
+    if (waitingForAnswer && maxReasoningMs > 0) {
+      const rem = maxReasoningMs - (now - startedAt)
+      if (rem < waitMs) {
+        waitMs = rem
+        reason = 'reasoning'
+      }
+    }
+    if (idleTimeoutMs > 0) {
+      const rem = idleTimeoutMs - (now - lastProgressAt)
+      if (rem < waitMs) {
+        waitMs = rem
+        reason = 'idle'
+      }
+    }
+    if (stopServerLoop && mapping.emulatedTools && maxStreamMs > 0) {
+      const rem = maxStreamMs - (now - startedAt)
+      if (rem < waitMs) {
+        waitMs = rem
+        reason = 'max'
+      }
+    }
+    return { waitMs, reason }
+  }
+
+  const markStalled = (reason) => {
+    if (reason === 'reasoning') {
+      state.serverLoop = true
+      state.runawayReasoning = true
+      state.stalled = true
+      state.stalledReason = `no answer after ${Math.round((Date.now() - startedAt) / 1000)}s`
+      state.terminal = true
+      state.chunks.length = 0
+    } else {
+      state.stalled = true
+      state.stalledReason =
+        reason === 'max'
+          ? `exceeded ${Math.round(maxStreamMs / 1000)}s`
+          : `no progress for ${Math.round(idleTimeoutMs / 1000)}s`
+    }
+  }
+
   try {
     for (;;) {
-      const { value, done } = await reader.read()
+      const { waitMs, reason } = nextDeadline()
+      if (waitMs <= 0) {
+        markStalled(reason)
+        break
+      }
+      const { value, done, timeout } = await readWithTimeout(reader, waitMs)
+      if (timeout) {
+        markStalled(reason)
+        break
+      }
       let stop = false
       for (const event of stream.feed(value, done)) {
         const live = apply(event)
@@ -307,9 +412,15 @@ function ndjsonReader() {
  * no Venice server-side agent loop (zero "Tool not found" loops) and serves both
  * free and credit models directly with separate `content` and `reasoning_content`.
  */
-export async function* collectPlainChatStream(upstreamBody, mapping, chunk) {
+export async function* collectPlainChatStream(
+  upstreamBody,
+  mapping,
+  chunk,
+  { idleTimeoutMs = streamIdleTimeoutMs } = {},
+) {
   const reader = upstreamBody.getReader()
   const stream = ndjsonReader()
+  let lastProgressAt = Date.now()
   const state = {
     text: '',
     answer: '',
@@ -319,6 +430,8 @@ export async function* collectPlainChatStream(upstreamBody, mapping, chunk) {
     steps: new Set(),
     nativeTools: new Set(),
     serverLoop: false,
+    stalled: false,
+    stalledReason: '',
     servingModelId: null,
     events: {},
   }
@@ -326,7 +439,18 @@ export async function* collectPlainChatStream(upstreamBody, mapping, chunk) {
 
   try {
     for (;;) {
-      const { value, done } = await reader.read()
+      const waitMs = idleTimeoutMs > 0 ? idleTimeoutMs - (Date.now() - lastProgressAt) : Infinity
+      if (waitMs <= 0) {
+        state.stalled = true
+        state.stalledReason = `no progress for ${Math.round(idleTimeoutMs / 1000)}s`
+        break
+      }
+      const { value, done, timeout } = await readWithTimeout(reader, waitMs)
+      if (timeout) {
+        state.stalled = true
+        state.stalledReason = `no progress for ${Math.round(idleTimeoutMs / 1000)}s`
+        break
+      }
       for (const event of stream.feed(value, done)) {
         if (!event || typeof event !== 'object') continue
         sawEvent = true
@@ -342,11 +466,13 @@ export async function* collectPlainChatStream(upstreamBody, mapping, chunk) {
         }
         if (event.kind === 'content') {
           if (typeof event.reasoning_content === 'string' && event.reasoning_content) {
+            lastProgressAt = Date.now()
             state.reasoning += event.reasoning_content
             const out = chunk({ reasoning_content: event.reasoning_content })
             if (out) yield out
           }
           if (typeof event.content === 'string' && event.content) {
+            lastProgressAt = Date.now()
             if (mapping.emulatedTools) state.text += event.content
             else {
               state.answer += event.content
@@ -359,6 +485,7 @@ export async function* collectPlainChatStream(upstreamBody, mapping, chunk) {
         if (event.kind === 'reasoning' || event.kind === 'thinking') {
           const r = event.content ?? event.reasoning ?? event.thinking ?? ''
           if (typeof r === 'string' && r) {
+            lastProgressAt = Date.now()
             state.reasoning += r
             const out = chunk({ reasoning_content: r })
             if (out) yield out
@@ -370,7 +497,7 @@ export async function* collectPlainChatStream(upstreamBody, mapping, chunk) {
   } finally {
     await reader.cancel().catch(() => {})
   }
-  if (sawEvent) state.terminal = true
+  if (sawEvent && !state.stalled) state.terminal = true
   return state
 }
 
@@ -428,7 +555,7 @@ function withAdHocToolGuard(veniceRequest) {
   return { ...veniceRequest, messages: nextMsgs }
 }
 
-async function sendChat(veniceRequest, { signal, images = [], temperature, topP, emulatedTools = false } = {}) {
+async function sendChatOnce(veniceRequest, { signal, images = [], temperature, topP, emulatedTools = false } = {}) {
   const useAdHocForContext =
     !images.length && AD_HOC_NATIVE_MODELS.has(veniceRequest.modelId) && requestChars(veniceRequest) > PLAIN_CHAT_MAX_CHARS
   if (!images.length && !useAdHocForContext) {
@@ -450,6 +577,16 @@ async function sendChat(veniceRequest, { signal, images = [], temperature, topP,
   }
   const response = await upstreamChat(agentPayload, INFERENCE_PATH, signal, images)
   return { response, mode: 'agent' }
+}
+
+async function sendChat(veniceRequest, opts = {}) {
+  try {
+    return await sendChatOnce(veniceRequest, opts)
+  } catch (error) {
+    if (!error?.stalled || opts.signal?.aborted) throw error
+    warn(`  ~ upstream stalled before headers (${error.message}), retrying once...`)
+    return await sendChatOnce(veniceRequest, opts)
+  }
 }
 
 /**
@@ -520,6 +657,28 @@ async function* openaiChunks(body, mapping, upstreamBody, signal, { mode = 'agen
   if (state.servingModelId && state.servingModelId !== body.model && body.model !== 'deepseek-v4-1-flash-free') {
     warn(`  ~ requested ${body.model}, Venice served ${state.servingModelId}`)
   }
+  if (!mapping.emulatedTools && state.stalled && !state.answer && !state.reasoning && !signal?.aborted) {
+    warn(`  ~ venice stream stalled (${state.stalledReason || 'idle timeout'}), retrying once...`)
+    const { response: retryResponse, mode: retryMode } = await sendChat(mapping.request, {
+      signal,
+      images: mapping.images,
+      temperature: body.temperature,
+      topP: body.top_p,
+      emulatedTools: false,
+    })
+    if (retryResponse.ok) {
+      state =
+        retryMode === 'plain'
+          ? yield* collectPlainChatStream(retryResponse.body, mapping, chunk)
+          : yield* collectStream(retryResponse.body, mapping, chunk, {
+              stopServerLoop: false,
+              bufferReasoning: false,
+            })
+      streamedReasoning = Boolean(state.reasoning)
+    } else {
+      await retryResponse.body?.cancel()
+    }
+  }
   let message = null
   const isCredit = !!MODELS[body.model]?.credit
 
@@ -532,16 +691,20 @@ async function* openaiChunks(body, mapping, upstreamBody, signal, { mode = 'agen
       debugRaw(
         `${body.model} attempt ${++attempt} • ${collected.steps.size} venice step(s)` +
           `${collected.nativeTools.size ? ` • native calls ${[...collected.nativeTools].join(',')}` : ''}` +
-          `${collected.serverLoop ? ' • stopped' : ''} • ${JSON.stringify(collected.events)}`,
+          `${collected.serverLoop ? ' • stopped' : ''}${collected.stalled ? ` • stalled(${collected.stalledReason})` : ''} • ${JSON.stringify(collected.events)}`,
         text,
       )
       if (collected.serverLoop) {
         if (collected.runawayReasoning) {
-          log(`  ~ venice ad-hoc reasoning stalled (${collected.reasoning.length} chars, no reply text), stopping`)
+          log(`  ~ venice ad-hoc reasoning stalled (${collected.reasoning.length} chars, ${collected.stalledReason || 'no reply text'}), stopping`)
         } else {
           log(`  ~ venice tool loop stopped after ${collected.steps.size} steps (native calls: ${[...collected.nativeTools].join(', ') || '?'})`)
         }
         return serverLoopMessage()
+      }
+      if (collected.stalled) {
+        log(`  ~ venice stream stalled (${collected.stalledReason || 'idle timeout'}), discarding partial reply`)
+        return { content: '', tool_calls: null, sawEnvelope: false, stalled: true }
       }
       const parsed = parseToolReply(text)
       if (!text.trim() && collected.reasoning.trim()) parsed.droppedNativeCall = true
@@ -635,7 +798,13 @@ async function* openaiChunks(body, mapping, upstreamBody, signal, { mode = 'agen
     applyFallback(message, state.text)
   }
 
-  if (!state.terminal) throw new Error('the Venice stream ended before response.completed')
+  if (!state.terminal) {
+    throw new Error(
+      state.stalled
+        ? `the Venice stream stalled (${state.stalledReason || 'timeout'})`
+        : 'the Venice stream ended before response.completed',
+    )
+  }
   if (!streamedReasoning) {
     for (const buffered of state.chunks) yield buffered
   }
@@ -836,7 +1005,15 @@ async function handleChat(req, res) {
   )
 
   const abort = new AbortController()
-  req.on('aborted', () => abort.abort())
+  const onDisconnect = () => {
+    if (!res.writableEnded) abort.abort()
+  }
+  req.on('aborted', onDisconnect)
+  res.on('close', onDisconnect)
+  const cleanupDisconnect = () => {
+    req.off('aborted', onDisconnect)
+    res.off('close', onDisconnect)
+  }
 
   let upstream
   let mode = 'agent'
@@ -849,39 +1026,45 @@ async function handleChat(req, res) {
       emulatedTools: mapping.emulatedTools,
     }))
   } catch (error) {
+    cleanupDisconnect()
     return openaiError(res, error instanceof SignInError || error.signIn ? 401 : 502, error.message)
   }
 
   if (!upstream.ok) {
     const text = await upstream.text().catch(() => '')
+    cleanupDisconnect()
     return openaiError(res, upstream.status, `${apiBase} responded HTTP ${upstream.status}: ${text.slice(0, 400)}`)
   }
 
   const chunks = openaiChunks(body, mapping, upstream.body, abort.signal, { mode })
 
   if (body.stream === false) {
-    const message = { role: 'assistant', content: '' }
-    let finish = 'stop'
-    let usage = null
-    for await (const part of chunks) {
-      if (part.usage) usage = part.usage
-      const choice = part.choices?.[0]
-      if (!choice) continue
-      if (choice.delta.content) message.content += choice.delta.content
-      if (choice.delta.reasoning_content) message.reasoning = (message.reasoning ?? '') + choice.delta.reasoning_content
-      if (choice.delta.tool_calls) message.tool_calls = choice.delta.tool_calls.map(({ index, ...call }) => call)
-      if (choice.finish_reason) finish = choice.finish_reason
+    try {
+      const message = { role: 'assistant', content: '' }
+      let finish = 'stop'
+      let usage = null
+      for await (const part of chunks) {
+        if (part.usage) usage = part.usage
+        const choice = part.choices?.[0]
+        if (!choice) continue
+        if (choice.delta.content) message.content += choice.delta.content
+        if (choice.delta.reasoning_content) message.reasoning = (message.reasoning ?? '') + choice.delta.reasoning_content
+        if (choice.delta.tool_calls) message.tool_calls = choice.delta.tool_calls.map(({ index, ...call }) => call)
+        if (choice.finish_reason) finish = choice.finish_reason
+      }
+      if (message.tool_calls && !message.content) message.content = null
+      if (!message.content && !message.tool_calls) message.content = ''
+      return json(res, 200, {
+        id: `chatcmpl-${randomUUID().replaceAll('-', '')}`,
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model: body.model,
+        choices: [{ index: 0, message, finish_reason: finish }],
+        usage,
+      })
+    } finally {
+      cleanupDisconnect()
     }
-    if (message.tool_calls && !message.content) message.content = null
-    if (!message.content && !message.tool_calls) message.content = ''
-    return json(res, 200, {
-      id: `chatcmpl-${randomUUID().replaceAll('-', '')}`,
-      object: 'chat.completion',
-      created: Math.floor(Date.now() / 1000),
-      model: body.model,
-      choices: [{ index: 0, message, finish_reason: finish }],
-      usage,
-    })
   }
 
   res.writeHead(200, {
@@ -898,17 +1081,20 @@ async function handleChat(req, res) {
   const stopKeepalive = () => {
     clearInterval(keepalive)
     req.off('aborted', stopKeepalive)
+    res.off('close', stopKeepalive)
   }
   req.on('aborted', stopKeepalive)
+  res.on('close', stopKeepalive)
 
   try {
     for await (const part of chunks) res.write(`data: ${JSON.stringify(part)}\n\n`)
     res.write('data: [DONE]\n\n')
   } catch (error) {
     warn('stream error:', error.message)
-    res.write(`data: ${JSON.stringify({ error: { message: error.message } })}\n\n`)
+    if (!res.writableEnded) res.write(`data: ${JSON.stringify({ error: { message: error.message } })}\n\n`)
   } finally {
     stopKeepalive()
+    cleanupDisconnect()
   }
   res.end()
 }
@@ -939,7 +1125,15 @@ async function handleAnthropicMessages(req, res) {
   )
 
   const abort = new AbortController()
-  req.on('aborted', () => abort.abort())
+  const onDisconnect = () => {
+    if (!res.writableEnded) abort.abort()
+  }
+  req.on('aborted', onDisconnect)
+  res.on('close', onDisconnect)
+  const cleanupDisconnect = () => {
+    req.off('aborted', onDisconnect)
+    res.off('close', onDisconnect)
+  }
 
   let upstream
   let mode = 'agent'
@@ -952,12 +1146,14 @@ async function handleAnthropicMessages(req, res) {
       emulatedTools: mapping.emulatedTools,
     }))
   } catch (error) {
+    cleanupDisconnect()
     const isAuth = error instanceof SignInError || error.signIn
     return anthropicError(res, isAuth ? 401 : 502, error.message, isAuth ? 'authentication_error' : 'api_error')
   }
 
   if (!upstream.ok) {
     const text = await upstream.text().catch(() => '')
+    cleanupDisconnect()
     return anthropicError(res, upstream.status, `${apiBase} responded HTTP ${upstream.status}: ${text.slice(0, 400)}`)
   }
 
@@ -966,8 +1162,12 @@ async function handleAnthropicMessages(req, res) {
   const chunks = openaiChunks(body, mapping, upstream.body, abort.signal, { mode })
 
   if (!body.stream) {
-    const msg = await openaiChunksToAnthropicMessage(chunks, { model: responseModel, inputTokens })
-    return json(res, 200, msg)
+    try {
+      const msg = await openaiChunksToAnthropicMessage(chunks, { model: responseModel, inputTokens })
+      return json(res, 200, msg)
+    } finally {
+      cleanupDisconnect()
+    }
   }
 
   res.writeHead(200, {
@@ -982,8 +1182,10 @@ async function handleAnthropicMessages(req, res) {
   const stopKeepalive = () => {
     clearInterval(keepalive)
     req.off('aborted', stopKeepalive)
+    res.off('close', stopKeepalive)
   }
   req.on('aborted', stopKeepalive)
+  res.on('close', stopKeepalive)
 
   try {
     for await (const frame of openaiChunksToAnthropicSSE(chunks, { model: responseModel, inputTokens })) {
@@ -991,9 +1193,10 @@ async function handleAnthropicMessages(req, res) {
     }
   } catch (error) {
     warn('anthropic stream error:', error.message)
-    res.write(sseFrame('error', { type: 'error', error: { type: 'api_error', message: error.message } }))
+    if (!res.writableEnded) res.write(sseFrame('error', { type: 'error', error: { type: 'api_error', message: error.message } }))
   } finally {
     stopKeepalive()
+    cleanupDisconnect()
   }
   res.end()
 }

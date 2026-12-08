@@ -286,3 +286,130 @@ test('collectStream stops runaway reasoning on buffered ad-hoc tool streams', as
   assert.deepEqual(state.chunks, [])
   assert.equal(wasCancelled(), true)
 })
+
+test('collectStream stops a silent buffered ad-hoc stream at maxReasoningMs and cancels upstream', async () => {
+  let cancelled = false
+  const body = new ReadableStream({
+    start(controller) {
+      // Emit 1 reasoning char then hang silently forever (the L465 / L396 pattern).
+      const init =
+        `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning' } })}\n\n` +
+        `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', output_index: 0, delta: 'x' })}\n\n`
+      controller.enqueue(new TextEncoder().encode(init))
+    },
+    cancel() {
+      cancelled = true
+    },
+  })
+  const started = Date.now()
+  const state = await drain(
+    collectStream(body, mapping, chunk, {
+      stopServerLoop: true,
+      bufferReasoning: true,
+      maxReasoningMs: 60,
+      idleTimeoutMs: 500,
+      maxStreamMs: 1000,
+    }),
+  )
+  assert.ok(Date.now() - started < 400, 'should abort promptly at maxReasoningMs')
+  assert.equal(state.serverLoop, true)
+  assert.equal(state.runawayReasoning, true)
+  assert.equal(state.stalled, true)
+  assert.deepEqual(state.chunks, [])
+  assert.equal(cancelled, true)
+})
+
+test('collectStream stops a keepalive-only buffered stream that produces no answer text', async () => {
+  let cancelled = false
+  let timer = null
+  const body = new ReadableStream({
+    start(controller) {
+      const enc = new TextEncoder()
+      timer = setInterval(() => {
+        try {
+          controller.enqueue(enc.encode(': keepalive\n\n'))
+        } catch {
+          clearInterval(timer)
+        }
+      }, 15)
+    },
+    cancel() {
+      cancelled = true
+      if (timer) clearInterval(timer)
+    },
+  })
+  const state = await drain(
+    collectStream(body, mapping, chunk, {
+      stopServerLoop: true,
+      bufferReasoning: true,
+      maxReasoningMs: 60,
+      idleTimeoutMs: 500,
+      maxStreamMs: 1000,
+    }),
+  )
+  assert.equal(state.serverLoop, true)
+  assert.equal(state.runawayReasoning, true)
+  assert.equal(state.stalled, true)
+  assert.equal(cancelled, true)
+})
+
+test('collectStream stops a stream that stalls mid-text or exceeds maxTextChars', async () => {
+  let cancelled1 = false
+  const stalledBody = new ReadableStream({
+    start(controller) {
+      const msg =
+        `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'message' } })}\n\n` +
+        `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', output_index: 0, delta: '{"content":"half' })}\n\n`
+      controller.enqueue(new TextEncoder().encode(msg))
+    },
+    cancel() {
+      cancelled1 = true
+    },
+  })
+  const s1 = await drain(
+    collectStream(stalledBody, mapping, chunk, {
+      stopServerLoop: true,
+      bufferReasoning: true,
+      maxReasoningMs: 500,
+      idleTimeoutMs: 60,
+      maxStreamMs: 1000,
+    }),
+  )
+  assert.equal(s1.stalled, true)
+  assert.equal(s1.terminal, false)
+  assert.equal(cancelled1, true)
+
+  const { body: hugeBody, wasCancelled } = sse(
+    [
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'message' } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'z'.repeat(120) },
+    ],
+    { close: false },
+  )
+  const s2 = await drain(
+    collectStream(hugeBody, mapping, chunk, {
+      stopServerLoop: true,
+      maxTextChars: 100,
+    }),
+  )
+  assert.equal(s2.stalled, true)
+  assert.equal(s2.terminal, false)
+  assert.match(s2.stalledReason, /exceeded 100 chars/)
+  assert.equal(wasCancelled(), true)
+})
+
+test('collectPlainChatStream stops a silent NDJSON stream on idle timeout and cancels upstream', async () => {
+  let cancelled = false
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ kind: 'meta', servingModelId: 'm' })}\n`))
+    },
+    cancel() {
+      cancelled = true
+    },
+  })
+  const state = await drain(collectPlainChatStream(body, mapping, chunk, { idleTimeoutMs: 60 }))
+  assert.equal(state.stalled, true)
+  assert.equal(state.terminal, false)
+  assert.equal(cancelled, true)
+})

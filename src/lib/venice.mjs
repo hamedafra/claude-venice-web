@@ -17,6 +17,8 @@ import {
   cloudflareRetries,
   cloudflareRetryDelayMs,
   cloudflareRetryJitter,
+  connectTimeoutSec,
+  headTimeoutMs,
   middlefaceVersion,
   requestTimeoutMs,
   sessionFile,
@@ -109,7 +111,14 @@ export async function veneziaFetch(url, init = {}) {
 
     const response =
       client === 'curl'
-        ? await curlFetch(url, { method: init.method, headers, body: init.body, signal })
+        ? await curlFetch(url, {
+            method: init.method,
+            headers,
+            body: init.body,
+            signal,
+            connectTimeoutSec,
+            headTimeoutMs,
+          })
         : await fetch(url, { ...init, headers, redirect: 'error', signal })
 
     // Clerk rotates __client while it is used; keep the newer value.

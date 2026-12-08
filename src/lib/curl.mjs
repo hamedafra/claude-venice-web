@@ -221,7 +221,10 @@ export function parseHead(buffer) {
 }
 
 /** `fetch()` lookalike backed by curl; resolves to a Response with a streaming body. */
-export function curlFetch(url, { method = 'GET', headers, body, signal } = {}) {
+export function curlFetch(
+  url,
+  { method = 'GET', headers, body, signal, connectTimeoutSec = 15, headTimeoutMs = 45_000 } = {},
+) {
   const bin = findCurl()
   if (!bin) return Promise.reject(new Error('curl is not installed (needed for the Venice inference route)'))
   if (!url.startsWith('https://')) return Promise.reject(new Error('curl transport only speaks https'))
@@ -241,7 +244,9 @@ export function curlFetch(url, { method = 'GET', headers, body, signal } = {}) {
       return reject(error)
     }
     const wire = wireArgsFor(curlVersion, bin)
-    const args = ['-sS', '--no-buffer', '--proto', '=https', ...wire, '-D', '-', '-X', method, '-H', `@${headerFile.file}`]
+    const args = ['-sS', '--no-buffer', '--proto', '=https', ...wire]
+    if (connectTimeoutSec > 0) args.push('--connect-timeout', String(connectTimeoutSec))
+    args.push('-D', '-', '-X', method, '-H', `@${headerFile.file}`)
     if (userAgent) args.push('-A', userAgent)
     if (body != null) args.push('--data-binary', '@-')
     args.push(url)
@@ -251,6 +256,13 @@ export function curlFetch(url, { method = 'GET', headers, body, signal } = {}) {
     let controller = null
     let settled = false
     let done = false
+    let headTimer = null
+    const clearHeadTimer = () => {
+      if (headTimer) {
+        clearTimeout(headTimer)
+        headTimer = null
+      }
+    }
     const push = (data) => {
       if (done || !controller) return
       try {
@@ -262,6 +274,7 @@ export function curlFetch(url, { method = 'GET', headers, body, signal } = {}) {
     let stderr = ''
 
     const fail = (error) => {
+      clearHeadTimer()
       if (!settled) {
         settled = true
         reject(error)
@@ -275,10 +288,22 @@ export function curlFetch(url, { method = 'GET', headers, body, signal } = {}) {
       }
     }
     const onAbort = () => {
+      clearHeadTimer()
       child.kill()
       fail(signal.reason ?? new Error('aborted'))
     }
     signal?.addEventListener('abort', onAbort, { once: true })
+
+    if (headTimeoutMs > 0) {
+      headTimer = setTimeout(() => {
+        if (settled) return
+        headerFile.remove()
+        child.kill()
+        const err = new Error(`curl: timed out after ${headTimeoutMs}ms waiting for response headers`)
+        err.stalled = true
+        fail(err)
+      }, headTimeoutMs)
+    }
 
     child.stdin.on('error', () => {})
     if (body != null) child.stdin.end(typeof body === 'string' ? body : Buffer.from(body))
@@ -304,6 +329,7 @@ export function curlFetch(url, { method = 'GET', headers, body, signal } = {}) {
       }
       if (!parsed) return
       // a response head means curl has long since read its headers
+      clearHeadTimer()
       headerFile.remove()
       settled = true
       const nullBody = [101, 204, 205, 304].includes(parsed.status)
@@ -321,6 +347,7 @@ export function curlFetch(url, { method = 'GET', headers, body, signal } = {}) {
     })
 
     child.on('close', (code) => {
+      clearHeadTimer()
       headerFile.remove()
       signal?.removeEventListener('abort', onAbort)
       if (code === 0 || code === null) {
