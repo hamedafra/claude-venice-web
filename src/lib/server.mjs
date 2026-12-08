@@ -141,6 +141,42 @@ function readWithTimeout(reader, ms) {
 }
 
 /**
+ * Detects a degenerate repetition loop at the tail of streamed text/reasoning:
+ * either 400+ identical characters in a row, or a non-whitespace block (4..250
+ * chars) repeated back-to-back for at least 12 repetitions AND >=240 total chars.
+ * Never triggers on legitimate long thinking or real code; catches runaway loops
+ * within seconds instead of letting them burn minutes.
+ */
+export function hasRepetitionLoop(
+  text,
+  { minPeriod = 4, maxPeriod = 250, minRepeats = 12, minTotal = 240, sameCharRun = 400 } = {},
+) {
+  const len = text.length
+  if (len >= sameCharRun) {
+    const ch = text[len - 1]
+    let run = 1
+    while (run < sameCharRun && text[len - 1 - run] === ch) run++
+    if (run >= sameCharRun) return true
+  }
+  if (len < minTotal) return false
+  for (let period = minPeriod; period <= maxPeriod; period++) {
+    const repeats = Math.max(minRepeats, Math.ceil(minTotal / period))
+    if (period * repeats > len) continue
+    const unit = text.slice(len - period)
+    if (unit.trim().length < 3) continue
+    let matched = true
+    for (let k = 2; k <= repeats; k++) {
+      if (text.slice(len - period * k, len - period * (k - 1)) !== unit) {
+        matched = false
+        break
+      }
+    }
+    if (matched) return true
+  }
+  return false
+}
+
+/**
  * Reads an upstream stream to completion, yielding deltas that are safe to
  * forward while it runs: reasoning always, content only when tools are not
  * emulated (in emulated mode the whole text has to be parsed first).
@@ -157,8 +193,8 @@ export async function* collectStream(
   {
     stopServerLoop = false,
     bufferReasoning = false,
-    maxReasoningChars = 12_000,
-    maxReasoningMs = 25_000,
+    maxReasoningChars = 0,
+    maxReasoningMs = 0,
     idleTimeoutMs = streamIdleTimeoutMs,
     maxStreamMs = streamMaxMs,
     maxTextChars = 200_000,
@@ -168,6 +204,8 @@ export async function* collectStream(
   const stream = sseReader()
   const startedAt = Date.now()
   let lastProgressAt = startedAt
+  let lastReasoningLoopCheck = 0
+  let lastTextLoopCheck = 0
   const state = {
     text: '',
     answer: '',
@@ -233,9 +271,18 @@ export async function* collectStream(
     }
     const checkRunawayReasoning = () => {
       if (!stopServerLoop || !mapping.emulatedTools || !bufferReasoning || state.text.length > 0) return false
-      if (state.reasoning.length > maxReasoningChars || Date.now() - startedAt > maxReasoningMs) {
+      const hitChars = maxReasoningChars > 0 && state.reasoning.length > maxReasoningChars
+      const hitTime = maxReasoningMs > 0 && Date.now() - startedAt > maxReasoningMs
+      let hitLoop = false
+      if (!hitChars && !hitTime && state.reasoning.length - lastReasoningLoopCheck >= 512) {
+        lastReasoningLoopCheck = state.reasoning.length
+        hitLoop = hasRepetitionLoop(state.reasoning)
+      }
+      if (hitChars || hitTime || hitLoop) {
         state.serverLoop = true
         state.runawayReasoning = true
+        state.stalled = true
+        state.stalledReason = hitLoop ? 'repetition loop in reasoning' : hitChars ? `reasoning exceeded ${maxReasoningChars} chars` : `reasoning exceeded ${Math.round(maxReasoningMs / 1000)}s`
         state.terminal = true
         state.chunks.length = 0
         return true
@@ -257,10 +304,20 @@ export async function* collectStream(
       }
       if (mapping.emulatedTools) {
         state.text += delta
-        if (stopServerLoop && maxTextChars > 0 && state.text.length > maxTextChars) {
-          state.stalled = true
-          state.stalledReason = `output exceeded ${maxTextChars} chars`
-          return STOP
+        if (stopServerLoop) {
+          if (maxTextChars > 0 && state.text.length > maxTextChars) {
+            state.stalled = true
+            state.stalledReason = `output exceeded ${maxTextChars} chars`
+            return STOP
+          }
+          if (state.text.length - lastTextLoopCheck >= 512) {
+            lastTextLoopCheck = state.text.length
+            if (hasRepetitionLoop(state.text)) {
+              state.stalled = true
+              state.stalledReason = 'repetition loop in output'
+              return STOP
+            }
+          }
         }
       } else {
         state.answer += delta

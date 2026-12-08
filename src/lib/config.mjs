@@ -41,13 +41,22 @@ export const requestTimeoutMs = Number(process.env.VENICE_WEB_TIMEOUT ?? 15 * 60
 export const connectTimeoutSec = Math.max(1, Number(process.env.VENICE_WEB_CONNECT_TIMEOUT ?? 15) || 15)
 
 /** Max time to wait for HTTP response headers before killing curl and retrying. */
-export const headTimeoutMs = Math.max(0, Number(process.env.VENICE_WEB_HEAD_TIMEOUT ?? 45_000) || 0)
+export const headTimeoutMs = Math.max(0, Number(process.env.VENICE_WEB_HEAD_TIMEOUT ?? 60_000) || 0)
 
-/** Max time an upstream stream may stay silent (no content/reasoning progress) before aborting. */
-export const streamIdleTimeoutMs = Math.max(0, Number(process.env.VENICE_WEB_STREAM_IDLE_TIMEOUT ?? 45_000) || 0)
+/**
+ * Max time an upstream stream may stay completely silent (zero content/reasoning
+ * deltas) before aborting and retrying. Resets on every received token, so long
+ * active thinking is never interrupted; 90s also leaves ample room for prefill
+ * on 1–2 MB conversations.
+ */
+export const streamIdleTimeoutMs = Math.max(0, Number(process.env.VENICE_WEB_STREAM_IDLE_TIMEOUT ?? 90_000) || 0)
 
-/** Max wall-clock duration for a single buffered emulated-tool stream attempt. */
-export const streamMaxMs = Math.max(0, Number(process.env.VENICE_WEB_STREAM_MAX_MS ?? 120_000) || 0)
+/**
+ * Optional wall-clock ceiling for a single buffered stream attempt (0 = off).
+ * Disabled by default so legitimate long thinking or large file writes are never
+ * cut short; hangs are caught by `streamIdleTimeoutMs` and repetition detection.
+ */
+export const streamMaxMs = Math.max(0, Number(process.env.VENICE_WEB_STREAM_MAX_MS ?? 0) || 0)
 
 /** How long a minted Clerk JWT is reused before it is refreshed (the real JWT lives ~60s). */
 export const tokenRefreshSkewMs = 15_000

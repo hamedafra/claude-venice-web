@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { collectPlainChatStream, collectStream } from '../src/lib/server.mjs'
+import { collectPlainChatStream, collectStream, hasRepetitionLoop } from '../src/lib/server.mjs'
 import {
   DROPPED_NATIVE_REMINDER,
   EMPTY_MARKER,
@@ -412,4 +412,66 @@ test('collectPlainChatStream stops a silent NDJSON stream on idle timeout and ca
   assert.equal(state.stalled, true)
   assert.equal(state.terminal, false)
   assert.equal(cancelled, true)
+})
+
+test('hasRepetitionLoop catches repeated loops and ignores legitimate code/prose', () => {
+  assert.equal(hasRepetitionLoop('const x = 1;\n'.repeat(30)), true)
+  assert.equal(hasRepetitionLoop('x'.repeat(450)), true)
+  assert.equal(hasRepetitionLoop('    '.repeat(40) + 'return ok;'), false)
+  assert.equal(
+    hasRepetitionLoop('Step 1: inspect the binary.\nStep 2: check key derivation.\nStep 3: verify AES-CTR output.\n'.repeat(3)),
+    false,
+  )
+})
+
+test('collectStream allows long active thinking without cutting off, and stops true repetition loops', async () => {
+  // Active thinking that emits steady deltas over >80ms must NOT be cut off by default
+  const chunks = Array.from({ length: 5 }, (_, i) => `Thinking carefully about step ${i + 1} of key derivation. `)
+  const activeBody = new ReadableStream({
+    async start(controller) {
+      const enc = new TextEncoder()
+      controller.enqueue(
+        enc.encode(
+          `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning' } })}\n\n`,
+        ),
+      )
+      for (const text of chunks) {
+        await new Promise((r) => setTimeout(r, 15))
+        controller.enqueue(
+          enc.encode(
+            `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', output_index: 0, delta: text })}\n\n`,
+          ),
+        )
+      }
+      for (const ev of message(1, '{"content":"solved","status":"done","tool_calls":[]}')) {
+        controller.enqueue(enc.encode(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`))
+      }
+      controller.close()
+    },
+  })
+  const okState = await drain(
+    collectStream(activeBody, mapping, chunk, {
+      stopServerLoop: true,
+      bufferReasoning: true,
+      idleTimeoutMs: 200,
+    }),
+  )
+  assert.equal(okState.stalled, false)
+  assert.equal(okState.serverLoop, false)
+  assert.equal(okState.terminal, true)
+  assert.match(okState.text, /solved/)
+
+  // True repetition loop in output text MUST stop early and cancel upstream
+  const { body: loopBody, wasCancelled } = sse(
+    [
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'message' } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'repeat-phrase-12345 '.repeat(35) },
+    ],
+    { close: false },
+  )
+  const loopState = await drain(collectStream(loopBody, mapping, chunk, { stopServerLoop: true }))
+  assert.equal(loopState.stalled, true)
+  assert.equal(loopState.terminal, false)
+  assert.match(loopState.stalledReason, /repetition loop/)
+  assert.equal(wasCancelled(), true)
 })
