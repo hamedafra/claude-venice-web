@@ -5,7 +5,9 @@ import {
   DROPPED_NATIVE_REMINDER,
   EMPTY_MARKER,
   NATIVE_CALL_REMINDER,
+  countTokens,
   dedupeCalls,
+  isCompactionNoToolsRequest,
   parseNativeCalls,
   preferAnswer,
   serializeToolsForPrompt,
@@ -474,4 +476,46 @@ test('collectStream allows long active thinking without cutting off, and stops t
   assert.equal(loopState.terminal, false)
   assert.match(loopState.stalledReason, /repetition loop/)
   assert.equal(wasCancelled(), true)
+})
+
+test('toVeniceRequest strips tools on /compact summarization requests and upgrades overflowing 524K chats to 1M model', () => {
+  const compactPrompt =
+    'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary of the conversation inside <summary>...</summary>.'
+  const tools = [{ type: 'function', function: { name: 'Bash', description: 'run', parameters: { type: 'object' } } }]
+
+  const small = toVeniceRequest({
+    model: 'deepseek-v4-1-flash-uncensored',
+    tools,
+    messages: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'hello' },
+      { role: 'user', content: compactPrompt },
+    ],
+  })
+  assert.equal(isCompactionNoToolsRequest({ messages: [{ role: 'user', content: compactPrompt }] }), true)
+  assert.equal(small.compaction, true)
+  assert.equal(small.emulatedTools, false)
+  assert.equal(small.toolNames.size, 0)
+  assert.equal(small.request.modelId, 'deepseek-v4-1-flash-uncensored')
+
+  // Overflowing 524K chat (>80% of 524,288) automatically routes compaction to 1M deepseek-v4-1-flash
+  const huge = toVeniceRequest({
+    model: 'deepseek-v4-1-flash-uncensored',
+    tools,
+    messages: [
+      { role: 'user', content: 'سلام دنیا '.repeat(60_000) },
+      { role: 'assistant', content: 'ok' },
+      { role: 'user', content: compactPrompt },
+    ],
+  })
+  assert.equal(huge.compaction, true)
+  assert.equal(huge.emulatedTools, false)
+  assert.equal(huge.request.modelId, 'deepseek-v4-1-flash')
+})
+
+test('countTokens accounts for non-ASCII (Persian) characters realistically', () => {
+  const en = countTokens('hello world '.repeat(100))
+  const fa = countTokens('سلام دنیای من '.repeat(100))
+  assert.ok(en > 300 && en < 450, `unexpected English token estimate: ${en}`)
+  assert.ok(fa > en * 2, `expected Persian estimate (${fa}) to be much higher than English (${en})`)
 })

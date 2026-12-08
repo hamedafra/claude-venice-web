@@ -884,7 +884,7 @@ async function* openaiChunks(body, mapping, upstreamBody, signal, { mode = 'agen
     }
   }
 
-  const prompt = countTokens(JSON.stringify(body.messages ?? []))
+  const prompt = countTokens(JSON.stringify(body.messages ?? [])) + (body.tools?.length ? countTokens(JSON.stringify(body.tools)) : 0)
   const completion = countTokens(contentForUsage) + countTokens(state.reasoning)
   yield chunk({}, finish, {
     usage: { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion },
@@ -1176,9 +1176,12 @@ async function handleAnthropicMessages(req, res) {
 
   const names = [...mapping.toolNames]
   const aliasNote = requestedModel && requestedModel !== body.model ? ` (from ${requestedModel})` : ''
+  const compactNote = mapping.compaction
+    ? ` [compaction: tools stripped${mapping.request.modelId !== body.model ? ` -> ${mapping.request.modelId}` : ''}]`
+    : ''
   const charsKB = Math.round(requestChars(mapping.request) / 1024)
   log(
-    `-> [anthropic] ${body.model}${aliasNote} • ${charsKB}KB • reasoning=${mapping.request.reasoningMode} • ${body.messages?.length ?? 0} msgs • ${names.length} tools${names.length ? ` [${names.join(',')}]` : ''}${mapping.images.length ? ` • ${mapping.images.length} image(s)` : ''} • stream=${body.stream}`,
+    `-> [anthropic] ${body.model}${aliasNote}${compactNote} • ${charsKB}KB • reasoning=${mapping.request.reasoningMode} • ${body.messages?.length ?? 0} msgs • ${names.length} tools${names.length ? ` [${names.join(',')}]` : ''}${mapping.images.length ? ` • ${mapping.images.length} image(s)` : ''} • stream=${body.stream}`,
   )
 
   const abort = new AbortController()
@@ -1214,7 +1217,8 @@ async function handleAnthropicMessages(req, res) {
     return anthropicError(res, upstream.status, `${apiBase} responded HTTP ${upstream.status}: ${text.slice(0, 400)}`)
   }
 
-  const inputTokens = countTokens(JSON.stringify(body.messages ?? []))
+  const inputTokens =
+    countTokens(JSON.stringify(body.messages ?? [])) + (body.tools?.length ? countTokens(JSON.stringify(body.tools)) : 0)
   const responseModel = requestedModel || body.model
   const chunks = openaiChunks(body, mapping, upstream.body, abort.signal, { mode })
 

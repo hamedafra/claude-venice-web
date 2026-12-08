@@ -574,9 +574,30 @@ export function serializeToolsForPrompt(tools, threshold = 12_000) {
 }
 
 /**
+ * Detects Claude Code / Claude Desktop `/compact` summarization requests.
+ * Those requests still attach the full client `tools` list (to preserve
+ * Anthropic prompt-cache prefixes) while telling the model in the last user
+ * message to respond with plain text only and call no tools. Emulating tools on
+ * such a request makes the model emit a tool call instead of `<summary>` text,
+ * causing "summarization produced empty response".
+ */
+export function isCompactionNoToolsRequest(body) {
+  const msgs = Array.isArray(body?.messages) ? body.messages : []
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const msg = msgs[i]
+    if (!msg || msg.role !== 'user') continue
+    const t = textOf(msg.content)
+    if (/\brespond with text only\b/i.test(t) && /\bdo not call any tools\b/i.test(t)) return true
+    if (/\byour task is to create a detailed summary of the conversation\b/i.test(t) && /<summary>/i.test(t)) return true
+    return false
+  }
+  return false
+}
+
+/**
  * Builds the upstream request.
  *
- * @returns {{ request: object, toolNames: Set<string>, toolSchemas: Map<string, object>, emulatedTools: boolean, images: {mediaId: string, mimeType: string, data: Buffer}[] }}
+ * @returns {{ request: object, toolNames: Set<string>, toolSchemas: Map<string, object>, emulatedTools: boolean, compaction: boolean, images: {mediaId: string, mimeType: string, data: Buffer}[] }}
  */
 export function toVeniceRequest(body) {
   if (!MODELS[body.model]) {
@@ -584,7 +605,8 @@ export function toVeniceRequest(body) {
   }
   if (!Array.isArray(body.messages) || body.messages.length === 0) throw new Error('messages must not be empty')
 
-  let tools = body.tool_choice === 'none' ? [] : (body.tools ?? [])
+  const compaction = isCompactionNoToolsRequest(body)
+  let tools = body.tool_choice === 'none' || compaction ? [] : (body.tools ?? [])
   const direct = tools.filter((tool) => tool?.function?.name && !WRAPPER_TOOLS.has(tool.function.name))
   if (direct.length) tools = direct
 
@@ -682,9 +704,17 @@ export function toVeniceRequest(body) {
     })
   }
 
+  let targetModel = body.model
+  if (compaction && (MODELS[targetModel]?.context ?? 0) < 1_000_000 && MODELS['deepseek-v4-1-flash']) {
+    const estimated = countTokens(JSON.stringify(messages))
+    if (estimated > (MODELS[targetModel]?.context ?? 0) * 0.8) {
+      targetModel = 'deepseek-v4-1-flash'
+    }
+  }
+
   return {
     request: {
-      modelId: body.model,
+      modelId: targetModel,
       systemPrompt: { instructions: instructions.filter(Boolean).join('\n\n') },
       messages: withImagesLast(messages),
       tools: [],
@@ -694,6 +724,7 @@ export function toVeniceRequest(body) {
     toolNames: names,
     toolSchemas: new Map(tools.map((tool) => [tool.function.name, tool.function.parameters ?? {}])),
     emulatedTools: tools.length > 0,
+    compaction,
     // bytes for the `input_image` parts above; they travel as multipart fields
     images,
   }
@@ -1338,7 +1369,13 @@ export function fallbackAnswerText(text) {
 /** Rough token estimate; the web endpoint reports none. */
 export function countTokens(text) {
   if (!text) return 0
-  return Math.max(1, Math.ceil(String(text).length / 4))
+  const s = String(text)
+  let nonAscii = 0
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) > 0x7f) nonAscii++
+  }
+  const ascii = s.length - nonAscii
+  return Math.max(1, Math.ceil(ascii / 3.2 + nonAscii * 0.85))
 }
 
 /**
