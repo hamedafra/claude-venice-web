@@ -13,9 +13,10 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { DEFAULT_MODEL, MODELS } from './models.mjs'
+import { plainModelId } from './model-routing.mjs'
 
-const defaultMainModel = () => process.env.VENICE_WEB_ANTHROPIC_MODEL || DEFAULT_MODEL
-const defaultSmallModel = () => process.env.VENICE_WEB_ANTHROPIC_SMALL_MODEL || DEFAULT_MODEL
+const defaultMainModel = () => plainModelId(process.env.VENICE_WEB_ANTHROPIC_MODEL || DEFAULT_MODEL)
+const defaultSmallModel = () => plainModelId(process.env.VENICE_WEB_ANTHROPIC_SMALL_MODEL || DEFAULT_MODEL)
 const allowCreditClaude = () => process.env.VENICE_WEB_ANTHROPIC_ALLOW_CREDIT === '1'
 
 /**
@@ -40,23 +41,26 @@ function shortHash(veniceId) {
 }
 
 export function toAnthropicModelId(veniceId) {
-  const model = MODELS[veniceId]
+  const model = MODELS[plainModelId(veniceId)]
   const prefix = model?.reasoning ? ANTHROPIC_REASONING_PREFIX : ANTHROPIC_MODEL_PREFIX
   // Claude Desktop only knows two context windows: 200K (default) and 1M (`[1m]`).
   // Tag every model above 200K with `[1m]` so Claude doesn't prematurely compact at
   // 167K; `src/sync.mjs` writes exact per-model `autoCompactWindow` limits into
   // `~/.claude-venice/config/settings.json` (e.g. 524288 for Uncensored, 262144 for Qwen).
   const suffix = model?.context > 200_000 ? '[1m]' : ''
-  return `${prefix}${shortHash(veniceId)}${suffix}`
+  // Keep the existing Claude picker ID when only the web version changes.
+  return `${prefix}${shortHash(model?.adHocId ?? veniceId)}${suffix}`
 }
 
 const ANTHROPIC_ID_MAP = new Map()
 for (const id of Object.keys(MODELS)) {
   if (id === 'deepseek-v4-1-flash-free') continue
-  const hash = shortHash(id)
-  // Accept both prefixes so existing sessions keep working seamlessly.
-  ANTHROPIC_ID_MAP.set(`${ANTHROPIC_REASONING_PREFIX}${hash}`, id)
-  ANTHROPIC_ID_MAP.set(`${ANTHROPIC_MODEL_PREFIX}${hash}`, id)
+  // Accept hashes of both the catalogue ID and the stable agent ID.
+  for (const key of new Set([id, MODELS[id].adHocId ?? id])) {
+    const hash = shortHash(key)
+    ANTHROPIC_ID_MAP.set(`${ANTHROPIC_REASONING_PREFIX}${hash}`, id)
+    ANTHROPIC_ID_MAP.set(`${ANTHROPIC_MODEL_PREFIX}${hash}`, id)
+  }
 }
 
 /**
@@ -103,20 +107,21 @@ export function resolveAnthropicModel(requested) {
   if (mapped && MODELS[mapped]) return mapped
 
   if (raw.startsWith(LEGACY_PREFIX)) {
-    const id = raw.slice(LEGACY_PREFIX.length).trim()
+    const id = plainModelId(raw.slice(LEGACY_PREFIX.length).trim())
     if (MODELS[id]) return id
   }
 
   if (raw.startsWith('credit:')) {
-    const id = raw.slice('credit:'.length).trim()
+    const id = plainModelId(raw.slice('credit:'.length).trim())
     if (MODELS[id]) return id
   }
 
-  const isClaudeName = /^claude[-_]/i.test(raw)
-  if (!isClaudeName && MODELS[raw]) return raw
+  const id = plainModelId(raw)
+  const isClaudeName = /^claude[-_]/i.test(raw) || /^claude[-_]/i.test(id)
+  if (!isClaudeName && MODELS[id]) return id
 
   if (isClaudeName) {
-    if (allowCreditClaude() && MODELS[raw]) return raw
+    if (allowCreditClaude() && MODELS[id]) return id
     if (/haiku/i.test(raw)) {
       const small = defaultSmallModel()
       return MODELS[small] ? small : DEFAULT_MODEL

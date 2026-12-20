@@ -55,6 +55,8 @@ Session discovery (`GET /v1/client`) yields the active session id and account. I
 
 ## 2. Inference request
 
+The updater joins `/api/app/models` with `agentModelOptions` from `/api/inference/workflow/chat/model_options` by ID or unique display name. Plain text requests normally use the catalogue ID on `/api/inference/chat`. With a matching `adHocId`, text over 135,000 characters or a plain HTTP 400/404 uses the agent endpoint below. Multipart images always go to the agent. The proxy substitutes the agent ID on the outgoing payload only.
+
 ```
 POST https://outerface.venice.ai/api/inference/chat/agents/ad-hoc
 authorization: Bearer <session JWT>
@@ -70,7 +72,7 @@ Body (responses-API flavoured, not chat-completions):
 
 ```jsonc
 {
-  "modelId": "deepseek-v4-1-flash-free",
+  "modelId": "deepseek-v4-1-flash",
   "systemPrompt": { "instructions": "…all system messages joined…" },
   "messages": [
     { "id": "<uuid>", "type": "message", "status": "completed", "role": "user",
@@ -138,11 +140,19 @@ Two facts make this necessary:
    ```
 2. `clientTools` must be shaped `{ name, description, inputSchema }`, and handing them over did **not** make the model call them: it kept calling Venice's own server tools (`view_media`) and then concluded `read_file` did not exist. Making that path work would mean teaching the model Venice's own call syntax *and* handling `veniceai:client_function_call` items - more moving parts than the envelope below.
 
-So the proxy hides the tool machinery from Venice entirely and asks the model for an envelope:
+Plain chat uses the following text envelope.
 
 ```json
 {"content": "text for the user", "status": "continue", "tool_calls": [{"name": "read", "arguments": {"path": "a.txt"}}]}
 ```
+
+On ad-hoc, the proxy formats its instructions, reminders and assistant history using a separate text envelope to reduce native calls. User text and results stay unchanged.
+
+```json
+{"content":"","status":"continue","client_actions":[{"operation":"read","input":{"path":"a.txt"}}]}
+```
+
+The proxy accepts actions only in one complete document. Each operation needs a name and an input object. An incomplete batch triggers a retry. The older `tool_calls` format remains readable.
 
 `status` is `continue` (more work, a tool call follows), `done` (the request is finished) or `ask` (a question only the user can answer). It is how the proxy learns whether a turn may end without reading the prose (§4.7).
 
@@ -224,7 +234,11 @@ What the stream shows (debug mode logs it): one `veniceai:tool_call_generation` 
 | 2-3 | a few | the model recovered and sent a proper envelope |
 | 10 (Venice's cap) | 12 of 86 replies | gave up without the result, every time |
 
-Fix: `collectStream()` stops reading once a response starts a 4th step (`SERVER_LOOP_STEPS = 3`), and the request is sent again with `NATIVE_CALL_REMINDER` ("your tools work; the only way to call a tool is `tool_calls`"). It counts as a format retry; the last allowed retry runs to the end so the turn always gets an answer. Format retries and judge checks now have separate budgets (2 each): with a shared budget, two format retries used it up and the last reply reached the user without the judge seeing it. The judge also treats "my tools are unavailable" as `stopped_early` when the tool results it sees worked.
+`collectStream()` cancels on the first unrecognized operation or explicit tool lookup error when client tools are present. The fourth generation step is a backstop. The proxy discards that attempt's buffered output and requests complete inputs again with reasoning disabled for the remaining retries of this turn. A detected name is only a hint if it matches the client registry.
+
+The guard remains active on every retry. The limit is three format retries for free models and two for credit models. Judge checks have a separate budget of two. Unresolved native interceptions or invalid batches return an error to the client.
+
+Historical results for the earlier step limit follow. These measurements predate the separate ad-hoc format.
 
 Measured on the two tasks that triggered it (OpenCode, 6 runs each): before, 2 of 8 and 2 of 12 runs ended with a "tools are broken" answer and the result only came after "Sonucu söyle."; after, 12 of 12 delivered the result in the final message, with 10 loops stopped and retried along the way.
 
@@ -254,8 +268,8 @@ OpenAI → Venice:
 | OpenAI | Venice |
 | --- | --- |
 | `system` / `developer` messages | joined into `systemPrompt.instructions` |
-| `assistant` text | envelope `{"content": …, "tool_calls": []}` |
-| `assistant.tool_calls` | envelope with `tool_calls: [{ id, name, arguments }]` |
+| `assistant` text | envelope with an empty `tool_calls` or `client_actions` array |
+| `assistant.tool_calls` | `tool_calls: [{ id, name, arguments }]` on plain chat or `client_actions: [{ id, operation, input }]` on ad-hoc |
 | `tool` message | `user` message with `{"tool_result": {…}}` |
 | `reasoning_effort` | `reasoningMode`: `none|minimal|disabled` → `disabled`, `medium|auto|adaptive` → `adaptive`, else `enabled` |
 | `tools` | prompt text (see §4) |

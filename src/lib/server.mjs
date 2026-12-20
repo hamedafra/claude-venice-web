@@ -29,6 +29,7 @@ import {
   countTokens,
   inspectCalls,
   judgeDecision,
+  parseAdHocToolReply,
   parseJudgeVerdict,
   parseToolReply,
   preferAnswer,
@@ -40,6 +41,7 @@ import {
   sseReader,
   toPlainChatRequest,
   toVeniceRequest,
+  withAdHocToolGuard,
   withRetryReminder,
 } from './emulate.mjs'
 import { MODELS } from './models.mjs'
@@ -222,9 +224,22 @@ export async function* collectStream(
   }
   const itemTypes = new Map()
 
+  const guardClientTools = stopServerLoop && mapping.emulatedTools && mapping.toolNames?.size
+  const stopNativeCall = () => {
+    state.serverLoop = true
+    state.terminal = true
+    state.text = ''
+    state.chunks.length = 0
+    return STOP
+  }
+
   const apply = (event) => {
     if (event.type === 'error' || event.type === 'response.failed') {
-      throw new Error(event.message ?? event.response?.error?.message ?? 'Venice generation failed')
+      const error = event.response?.error ?? event.error ?? event
+      const message = error.message ?? event.message ?? 'Venice generation failed'
+      if (guardClientTools && (error.code === 'tool_not_found' || error.type === 'tool_not_found' ||
+          /^tools? not found\b/i.test(message))) return stopNativeCall()
+      throw new Error(message)
     }
     if (event.type === 'response.output_item.added' && event.item?.type) {
       itemTypes.set(event.output_index, event.item.type)
@@ -243,31 +258,17 @@ export async function* collectStream(
         debugRaw(`${mapping.request.modelId} server item ${event.item.type}`, JSON.stringify(event.item).slice(0, 2000))
       }
     }
-    if (event.type === 'veniceai:tool_call_generation.in_progress') {
-      for (const tool of event.detected_tools ?? []) {
-        if (!tool?.name) continue
-        state.nativeTools.add(tool.name)
-        // If Venice caught an Unrecognized native tool call while client tools
-        // are emulated, Venice is guaranteed to reply "Tool not found" (whether
-        // the model used an exact tool name like `Write` or an alias like
-        // `bash` for `mcp__workspace__bash`). Cut the stream on step 1 and drop
-        // any buffered reasoning so "Tool not found" never leaks to the client.
-        if (stopServerLoop && mapping.emulatedTools && tool.type === 'Unrecognized' && mapping.toolNames?.size) {
-          state.serverLoop = true
-          state.terminal = true
-          state.chunks.length = 0
-          return STOP
-        }
+    const generationItem = event.item?.type === 'veniceai:tool_call_generation'
+    if (generationItem && event.item.id) state.steps.add(event.item.id)
+    if (generationItem || event.type === 'veniceai:tool_call_generation.in_progress' ||
+        event.type === 'veniceai:tool_call_generation.done') {
+      // A late detection can arrive on the output item itself. It carries
+      // names, not usable arguments. Ask for the complete operation afresh.
+      for (const tool of event.detected_tools ?? event.item?.detected_tools ?? []) {
+        if (tool?.name) state.nativeTools.add(tool.name)
+        if (guardClientTools && tool?.type === 'Unrecognized') return stopNativeCall()
       }
-    }
-    if (event.item?.type === 'veniceai:tool_call_generation' && event.item.id) {
-      state.steps.add(event.item.id)
-      if (stopServerLoop && mapping.emulatedTools && state.steps.size > SERVER_LOOP_STEPS) {
-        state.serverLoop = true
-        state.terminal = true
-        state.chunks.length = 0
-        return STOP
-      }
+      if (stopServerLoop && mapping.emulatedTools && state.steps.size > SERVER_LOOP_STEPS) return stopNativeCall()
     }
     const checkRunawayReasoning = () => {
       if (!stopServerLoop || !mapping.emulatedTools || !bufferReasoning || state.text.length > 0) return false
@@ -558,22 +559,8 @@ export async function* collectPlainChatStream(
   return state
 }
 
-/**
- * Models that `/api/inference/chat/agents/ad-hoc` serves natively (without
- * silent fallback) with full 524K–1M context. Measured live: Venice's plain
- * `/api/inference/chat` route preserves full systemPrompt + history up to
- * ~145 KB (and starts dropping older prompt turns past ~150–175 KB), with ZERO
- * Venice server-side agent loop (zero "Tool not found"), no injected Venice
- * system prompt, and clean full-reasoning tool calls. So requests up to 135 KB
- * stay on `/api/inference/chat`, and only very long sessions (>135 KB) on
- * ad-hoc-native models spill over to `INFERENCE_PATH` for the 524K–1M window.
- */
-const AD_HOC_NATIVE_MODELS = new Set([
-  'deepseek-v4-1-flash',
-  'z-ai-glm-5-3-flash',
-  'deepseek-v4-1-flash-uncensored',
-  'deepseek-v4-1-flash-free',
-])
+// Plain chat can drop early turns in long sessions. Only switch text requests
+// to the agent when the current catalogue supplies its route-specific ID.
 const PLAIN_CHAT_MAX_CHARS = 135_000
 
 function requestChars(veniceRequest) {
@@ -586,40 +573,19 @@ function requestChars(veniceRequest) {
   return total
 }
 
-/**
- * Sends a chat request to Venice:
- * - Small/normal text turns use `/api/inference/chat` (no Venice agent loop,
- *   real model routing for all 123 free + credit models).
- * - Large-context turns (>24 KB) on ad-hoc-native models (`deepseek-v4-1-flash`,
- *   `z-ai-glm-5-3-flash`, `deepseek-v4-1-flash-uncensored`) use `INFERENCE_PATH`
- *   so Venice preserves the full 524K–1M context instead of silently truncating
- *   earlier conversation history.
- * - Image turns always use `INFERENCE_PATH` (multipart vision).
- */
-const AD_HOC_NO_NATIVE_NOTE =
-  ' Note: in this environment your native function list only exposes view_media — NEVER invoke client tools via native function calling (they return "Tool not found"); write them ONLY as plain-text JSON inside tool_calls.'
-
-function withAdHocToolGuard(veniceRequest) {
-  const msgs = veniceRequest.messages ?? []
-  const lastIdx = msgs.findLastIndex((m) => m.role === 'user')
-  if (lastIdx < 0) return veniceRequest
-  const target = msgs[lastIdx]
-  const parts = Array.isArray(target.content) ? target.content : []
-  const textIdx = parts.findLastIndex((p) => p?.type === 'output_text' && typeof p.text === 'string')
-  if (textIdx < 0 || parts[textIdx].text.includes('only exposes view_media')) return veniceRequest
-  const nextParts = parts.map((p, i) => (i === textIdx ? { ...p, text: p.text + AD_HOC_NO_NATIVE_NOTE } : p))
-  const nextMsgs = msgs.map((m, i) => (i === lastIdx ? { ...m, content: nextParts } : m))
-  return { ...veniceRequest, messages: nextMsgs }
-}
-
-async function sendChatOnce(veniceRequest, { signal, images = [], temperature, topP, emulatedTools = false } = {}) {
-  const useAdHocForContext =
-    !images.length && AD_HOC_NATIVE_MODELS.has(veniceRequest.modelId) && requestChars(veniceRequest) > PLAIN_CHAT_MAX_CHARS
-  if (!images.length && !useAdHocForContext) {
-    const session = await loadSession().catch(() => null)
+export async function sendChatOnce(
+  veniceRequest,
+  { signal, images = [], temperature, topP, emulatedTools = false } = {},
+  { send = upstreamChat, sessionForChat = loadSession } = {},
+) {
+  // Requests, including retry templates, keep the catalogue ID. Translate it
+  // only on the outgoing agent payload, after the route has been chosen.
+  const adHocId = MODELS[veniceRequest.modelId]?.adHocId
+  if (!images.length && (!adHocId || requestChars(veniceRequest) <= PLAIN_CHAT_MAX_CHARS)) {
+    const session = await sessionForChat().catch(() => null)
     const plainBody = toPlainChatRequest(veniceRequest, { userId: session?.uid ?? '', temperature, topP })
-    const response = await upstreamChat(plainBody, CHAT_PATH, signal)
-    if (response.ok || (response.status !== 400 && response.status !== 404)) {
+    const response = await send(plainBody, CHAT_PATH, signal)
+    if (response.ok || !adHocId || (response.status !== 400 && response.status !== 404)) {
       return { response, mode: 'plain' }
     }
     const errText = await response.text().catch(() => '')
@@ -628,11 +594,14 @@ async function sendChatOnce(veniceRequest, { signal, images = [], temperature, t
   // Respect the caller's chosen `reasoningMode` (from Claude Desktop's Effort
   // slider or OpenAI `reasoning_effort`). Optional env override
   // `VENICE_WEB_ADHOC_NO_REASONING=1` forces reasoning off on ad-hoc tools.
-  let agentPayload = emulatedTools ? withAdHocToolGuard(veniceRequest) : veniceRequest
+  // Multipart images require the agent endpoint even for unlisted models.
+  if (!adHocId) warn(`  ~ no agent mapping for ${veniceRequest.modelId}, image request may use Venice's default model`)
+  let agentPayload = { ...veniceRequest, modelId: adHocId ?? veniceRequest.modelId }
+  if (emulatedTools) agentPayload = withAdHocToolGuard(agentPayload)
   if (emulatedTools && process.env.VENICE_WEB_ADHOC_NO_REASONING === '1' && agentPayload.reasoningMode !== 'disabled') {
     agentPayload = { ...agentPayload, reasoningMode: 'disabled' }
   }
-  const response = await upstreamChat(agentPayload, INFERENCE_PATH, signal, images)
+  const response = await send(agentPayload, INFERENCE_PATH, signal, images)
   return { response, mode: 'agent' }
 }
 
@@ -688,7 +657,7 @@ async function askJudge(body, message, signal) {
  * upstream attempt. `preferAnswer()` decides whether the retry replaces the
  * first answer, so a retry can never blank out a good reply.
  */
-async function* openaiChunks(body, mapping, upstreamBody, signal, { mode = 'agent' } = {}) {
+export async function* openaiChunks(body, mapping, upstreamBody, signal, { mode = 'agent', send = sendChat } = {}) {
   const id = `chatcmpl-${randomUUID().replaceAll('-', '')}`
   const created = Math.floor(Date.now() / 1000)
   const chunk = (delta, finish = null, extra = {}) => ({
@@ -711,12 +680,12 @@ async function* openaiChunks(body, mapping, upstreamBody, signal, { mode = 'agen
           bufferReasoning: initialBuffered,
         })
   let streamedReasoning = !initialBuffered && Boolean(state.reasoning)
-  if (state.servingModelId && state.servingModelId !== body.model && body.model !== 'deepseek-v4-1-flash-free') {
-    warn(`  ~ requested ${body.model}, Venice served ${state.servingModelId}`)
+  if (state.servingModelId && state.servingModelId !== mapping.request.modelId) {
+    warn(`  ~ requested ${mapping.request.modelId}, Venice served ${state.servingModelId}`)
   }
   if (!mapping.emulatedTools && state.stalled && !state.answer && !state.reasoning && !signal?.aborted) {
     warn(`  ~ venice stream stalled (${state.stalledReason || 'idle timeout'}), retrying once...`)
-    const { response: retryResponse, mode: retryMode } = await sendChat(mapping.request, {
+    const { response: retryResponse, mode: retryMode } = await send(mapping.request, {
       signal,
       images: mapping.images,
       temperature: body.temperature,
@@ -737,12 +706,12 @@ async function* openaiChunks(body, mapping, upstreamBody, signal, { mode = 'agen
     }
   }
   let message = null
-  const isCredit = !!MODELS[body.model]?.credit
+  const isCredit = !!MODELS[mapping.request.modelId]?.credit
 
   if (mapping.emulatedTools) {
     const available = [...mapping.toolNames]
     let attempt = 0
-    const read = (text, collected) => {
+    const read = (text, collected, route) => {
       // every attempt, not only the one that is kept: discarded retries are where
       // the odd replies hide
       debugRaw(
@@ -763,12 +732,12 @@ async function* openaiChunks(body, mapping, upstreamBody, signal, { mode = 'agen
         log(`  ~ venice stream stalled (${collected.stalledReason || 'idle timeout'}), discarding partial reply`)
         return { content: '', tool_calls: null, sawEnvelope: false, stalled: true }
       }
-      const parsed = parseToolReply(text)
+      const parsed = route === 'agent' ? parseAdHocToolReply(text) : parseToolReply(text)
       if (!text.trim() && collected.reasoning.trim()) parsed.droppedNativeCall = true
       for (const rename of inspectCalls(parsed, mapping.toolSchemas)) log(`  ~ tool name ${rename}`)
       return parsed
     }
-    message = read(state.text, state)
+    message = read(state.text, state, mode)
     const last = [...(body.messages ?? [])].reverse().find((item) => item.role !== 'system' && item.role !== 'developer')
     let judged = 0
     let formatRetries = 0
@@ -782,6 +751,7 @@ async function* openaiChunks(body, mapping, upstreamBody, signal, { mode = 'agen
     )
 
     for (;;) {
+      signal?.throwIfAborted()
       let decision = shouldRetry({ message, lastRole: last?.role, available, credit: isCredit })
       // On a user turn where the model already answered with `status: "done"` (e.g.
       // a greeting or direct question), consult the fast free judge first instead
@@ -803,16 +773,21 @@ async function* openaiChunks(body, mapping, upstreamBody, signal, { mode = 'agen
       log(`  ~ ${decision.reason}, retrying${reasoningOff ? ' (reasoning off)' : ''}...`)
       try {
         // the retry resends the same image parts, so their bytes go along again
-        let retryRequest = withRetryReminder(mapping.request, decision.reminder)
+        const detectedNames = [...state.nativeTools].filter((name) => mapping.toolNames.has(name))
+        let retryRequest = withRetryReminder(mapping.request, decision.reminder, detectedNames)
         if (reasoningOff) retryRequest = { ...retryRequest, reasoningMode: 'disabled' }
-        const { response: retryResponse, mode: retryMode } = await sendChat(retryRequest, {
+        const { response: retryResponse, mode: retryMode } = await send(retryRequest, {
           signal,
           images: mapping.images,
           temperature: body.temperature,
           topP: body.top_p,
           emulatedTools: mapping.emulatedTools,
         })
-        if (!retryResponse.ok) break
+        if (!retryResponse.ok) {
+          await retryResponse.body?.cancel()
+          warn(`  ~ retry failed: HTTP ${retryResponse.status}`)
+          break
+        }
         // Avoid concatenating duplicate retry thinking onto an already-streamed thinking block.
         const retryChunk = streamedReasoning ? () => null : chunk
         const retryBuffered = retryMode === 'agent'
@@ -826,7 +801,8 @@ async function* openaiChunks(body, mapping, upstreamBody, signal, { mode = 'agen
                 bufferReasoning: retryBuffered,
               })
         if (!retryBuffered && retryState.reasoning) streamedReasoning = true
-        const retryMessage = read(retryState.text, retryState)
+        const retryMessage = read(retryState.text, retryState, retryMode)
+        if (retryMessage.serverLoop || retryMessage.droppedNativeCall) reasoningOff = true
         if (preferAnswer(retryMessage, message, { replaceAnswer: decision.replaceAnswer })) {
           state = retryState
           message = retryMessage
@@ -836,19 +812,23 @@ async function* openaiChunks(body, mapping, upstreamBody, signal, { mode = 'agen
           if (decision.reason.startsWith('judge:')) break
         }
       } catch (error) {
+        signal?.throwIfAborted()
         warn('  ~ retry failed:', error.message)
         break
       }
     }
 
-    // Never forward unknown/unexecutable tool calls to the client after retries are exhausted.
-    if (message.tool_calls && mapping.toolNames.size) {
-      const valid = message.tool_calls.filter((call) => mapping.toolNames.has(call.function?.name))
-      if (valid.length !== message.tool_calls.length) {
-        const dropped = message.tool_calls.filter((call) => !mapping.toolNames.has(call.function?.name)).map((call) => call.function?.name)
-        warn(`  ~ dropped unknown tool call(s): ${dropped.join(', ')}`)
-        message.tool_calls = valid.length ? valid : null
-      }
+    signal?.throwIfAborted()
+    // Stopping a native loop sets terminal only to stop the reader. Its partial
+    // output cannot be used as an answer, even when the retry itself failed.
+    if (message.serverLoop) {
+      if (state.stalled) throw new Error(`the Venice stream stalled (${state.stalledReason || 'timeout'})`)
+      throw new Error('Venice could not recover from a native tool call. Please retry the turn.')
+    }
+    // A batch can have dependencies. Never execute only a subset or forward
+    // a known tool with missing required arguments after retries are exhausted.
+    if (message.invalidActions || message.problems?.length) {
+      throw new Error('Venice returned an invalid tool call. Please retry the turn.')
     }
 
     // Never forward a blank assistant turn: it is invisible in the client.
@@ -1147,6 +1127,7 @@ async function handleChat(req, res) {
     for await (const part of chunks) res.write(`data: ${JSON.stringify(part)}\n\n`)
     res.write('data: [DONE]\n\n')
   } catch (error) {
+    if (abort.signal.aborted) return
     warn('stream error:', error.message)
     if (!res.writableEnded) res.write(`data: ${JSON.stringify({ error: { message: error.message } })}\n\n`)
   } finally {
@@ -1253,6 +1234,7 @@ async function handleAnthropicMessages(req, res) {
       res.write(frame)
     }
   } catch (error) {
+    if (abort.signal.aborted) return
     warn('anthropic stream error:', error.message)
     if (!res.writableEnded) res.write(sseFrame('error', { type: 'error', error: { type: 'api_error', message: error.message } }))
   } finally {
@@ -1315,6 +1297,7 @@ export function createServer() {
 
       openaiError(res, 404, `unknown endpoint: ${req.method} ${url.pathname}`, 'not_found')
     } catch (error) {
+      if (res.destroyed) return
       if (error instanceof SignInError) return fail(401, error.message, isAnthropicRoute ? 'authentication_error' : 'venice_web_error')
       if (error instanceof ImageRequestError) return fail(error.status ?? 400, error.message, 'invalid_request_error')
       warn('request error:', error.stack ?? error.message)

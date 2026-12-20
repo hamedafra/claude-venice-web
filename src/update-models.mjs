@@ -12,11 +12,11 @@
 import { renameSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { apiBase } from './lib/config.mjs'
-import { curlFetch } from './lib/curl.mjs'
+import { apiBase, middlefaceVersion } from './lib/config.mjs'
+import { matchAgentModels } from './lib/model-routing.mjs'
 import { log, warn } from './lib/log.mjs'
 import { DEFAULT_MODEL, DEFAULT_SMALL_MODEL, MODELS } from './lib/models.mjs'
-import { loadSession, mintToken } from './lib/venice.mjs'
+import { mintToken, veneziaFetch } from './lib/venice.mjs'
 
 const dryRun = process.argv.includes('--dry-run')
 const modelsPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'lib', 'models.mjs')
@@ -55,10 +55,10 @@ const FREE_RANK = [
 ]
 const freeRankIndex = new Map(FREE_RANK.map((id, i) => [id, i]))
 
-function sortFree(models) {
+function sortFree(models, matches) {
   return [...models].sort((a, b) => {
-    const ra = freeRankIndex.get(a.id)
-    const rb = freeRankIndex.get(b.id)
+    const ra = freeRankIndex.get(matches.get(a.id) ?? a.id)
+    const rb = freeRankIndex.get(matches.get(b.id) ?? b.id)
     if (ra !== undefined && rb !== undefined) return ra - rb
     // Unknown (newly released) free models rank right after the top-5 flagships
     const newRank = 5.5
@@ -90,32 +90,32 @@ function toEntry(m, credit) {
   }
 }
 
-function formatLine(id, entry) {
-  return `  ${JSON.stringify(id)}: { name: ${JSON.stringify(entry.name)}, context: ${entry.context}, output: ${entry.output}, reasoning: ${entry.reasoning}, vision: ${entry.vision}, credit: ${entry.credit} },`
+function formatLine(id, entry, adHocId) {
+  const agent = adHocId ? `, adHocId: ${JSON.stringify(adHocId)}` : ''
+  return `  ${JSON.stringify(id)}: { name: ${JSON.stringify(entry.name)}, context: ${entry.context}, output: ${entry.output}, reasoning: ${entry.reasoning}, vision: ${entry.vision}, credit: ${entry.credit}${agent} },`
+}
+
+async function fetchCatalogue(route) {
+  const token = await mintToken()
+  const res = await veneziaFetch(apiBase + route, {
+    headers: { authorization: `Bearer ${token}`, 'x-venice-middleface-version': middlefaceVersion },
+  })
+  if (!res.ok) {
+    await res.body?.cancel()
+    throw new Error(`${route} returned HTTP ${res.status}`)
+  }
+  return res.json()
 }
 
 async function main() {
-  const session = await loadSession()
-  const token = await mintToken(session)
-  const url = `${apiBase}/api/app/models`
-  const res = await curlFetch(url, {
-    headers: {
-      authorization: `Bearer ${token}`,
-      cookie: session.cookies,
-      'user-agent': session.userAgent,
-      origin: 'https://venice.ai',
-      referer: 'https://venice.ai/',
-    },
-  })
-  if (!res.ok) {
-    const body = await res.text().catch(() => '')
-    throw new Error(`${url} returned HTTP ${res.status}: ${body.slice(0, 200)}`)
-  }
-  const data = await res.json()
+  const data = await fetchCatalogue('/api/app/models')
   const rawText = (data.text?.models ?? []).filter((m) => m?.id && m.active && !m.offline && !m.staffOnly)
   if (!rawText.length) throw new Error('Venice returned 0 active text models')
 
-  const freeModels = sortFree(rawText.filter((m) => !m.usesCredits))
+  const options = await fetchCatalogue('/api/inference/workflow/chat/model_options')
+  const { matches, skipped } = matchAgentModels(rawText, options.agentModelOptions)
+  const freeModels = sortFree(rawText.filter((m) => !m.usesCredits), matches)
+  if (!freeModels.length) throw new Error('Venice returned no free models for the default')
   const creditModels = rawText.filter((m) => m.usesCredits)
 
   const nextEntries = []
@@ -151,14 +151,18 @@ async function main() {
   const added = [...nextIds].filter((id) => !prevIds.has(id))
   const removed = [...prevIds].filter((id) => !nextIds.has(id))
 
-  const defaultModel = nextIds.has(DEFAULT_MODEL) ? DEFAULT_MODEL : (freeModels[0]?.id ?? nextEntries[0][0])
-  const defaultSmall = nextIds.has(DEFAULT_SMALL_MODEL) ? DEFAULT_SMALL_MODEL : defaultModel
+  // Keep the same free default across catalogue version changes, using the
+  // previous agent ID when the previous web ID has disappeared.
+  const keepFree = (id) => freeModels.find((m) => m.id === id)?.id ??
+    freeModels.find((m) => matches.get(m.id) === (MODELS[id]?.adHocId ?? id))?.id
+  const defaultModel = keepFree(DEFAULT_MODEL) ?? freeModels[0].id
+  const defaultSmall = keepFree(DEFAULT_SMALL_MODEL) ?? defaultModel
 
-  const freeLines = nextEntries.filter(([, e]) => !e.credit).map(([id, e]) => formatLine(id, e))
-  const creditLines = nextEntries.filter(([, e]) => e.credit).map(([id, e]) => formatLine(id, e))
+  const freeLines = nextEntries.filter(([, e]) => !e.credit).map(([id, e]) => formatLine(id, e, matches.get(id)))
+  const creditLines = nextEntries.filter(([, e]) => e.credit).map(([id, e]) => formatLine(id, e, matches.get(id)))
 
   const output = `/**
- * All active text models from venice.ai web catalogue:
+ * Keys are Plain Chat IDs. Optional adHocId values come from agentModelOptions.
  * - Free models first (\`credit: false\`, sorted strongest-first, no credits spent on web/Pro plan)
  * - Paid credit models next (\`credit: true\`, labeled \`(credit)\`)
  *
@@ -197,6 +201,11 @@ export const DEFAULT_EDIT_MODEL = 'firered-image-edit'
 `
 
   log(`fetched ${freeModels.length} free + ${creditModels.length} credit active Venice models`)
+  log(`matched ${matches.size} ad-hoc models`)
+  for (const [id, agentId] of matches) {
+    if (id !== agentId) log(`  plain ${id} -> ad-hoc ${agentId}`)
+  }
+  if (skipped.length) warn(`  unmatched agent options: ${skipped.join(', ')}`)
   if (added.length) log(`  + added (${added.length}): ${added.join(', ')}`)
   if (removed.length) warn(`  - removed (${removed.length}): ${removed.join(', ')}`)
   if (!added.length && !removed.length) log('  = model IDs unchanged (order/metadata refreshed)')

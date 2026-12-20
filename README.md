@@ -23,11 +23,10 @@ Claude Code / Claude Desktop ──HTTP──> 127.0.0.1:3456 ──HTTPS + sess
   - `Low` → `disabled` (fastest)
   - `Medium` → `adaptive`
   - `High` / `Extra` / `Max` → `enabled`
-- **Smart hybrid routing (`<= 135 KB` plain chat, `> 135 KB` full-context ad-hoc)**:
-  - Requests up to 135 KB go through `/api/inference/chat` (`includeVeniceSystemPrompt: false`, live thinking stream, real model routing for all 122 models, zero Venice server-side `Tool not found` loops).
-  - Very long sessions (`> 135 KB`) on 524K–1M ad-hoc-native models (`deepseek-v4-1-flash`, `z-ai-glm-5-3-flash`, `deepseek-v4-1-flash-uncensored`) seamlessly switch to `/api/inference/chat/agents/ad-hoc` with the full conversation history preserved and zero context loss.
-- **Credit-safe by default**: Built-in `claude-*` names (including Claude Desktop's background title/helper calls) automatically map to the default free model (`deepseek-v4-1-flash`) unless you explicitly select a `(credit)` model from the picker or opt in via `VENICE_WEB_ANTHROPIC_ALLOW_CREDIT=1` / `credit:<model>`.
-- **All 122 active Venice web text models + free image generation/editing**: Free models listed first as `(free)`, paid credit models after as `(credit)`.
+- **Hybrid routing** uses `/api/inference/chat` for text up to 135,000 characters. Larger text requests switch to `/api/inference/chat/agents/ad-hoc` when the selected model has an agent ID. Images use the agent route.
+- **Client tools** use a text JSON format on ad-hoc. If Venice intercepts an operation, the proxy cancels that attempt and requests complete arguments again.
+- **Credit-safe by default**: Built-in `claude-*` names (including Claude Desktop's background title/helper calls) automatically map to the default free model (`deepseek-v4-1-flash-1214`) unless you explicitly select a `(credit)` model from the picker or opt in via `VENICE_WEB_ANTHROPIC_ALLOW_CREDIT=1` / `credit:<model>`.
+- **Active Venice web text models + free image generation/editing**: Free models listed first as `(free)`, paid credit models after as `(credit)`.
 - **Zero runtime dependencies**: Node 22+ and system `curl`.
 
 ---
@@ -99,22 +98,22 @@ One-time setup inside the isolated Claude Desktop window:
 
 | Model | ID | Context | Best for |
 | --- | --- | --- | --- |
-| **DeepSeek V4.1 Flash (1017) (free)** *(default)* | `deepseek-v4-1-flash` | 1M | General coding, Cowork & Code, very long sessions |
+| **DeepSeek V4.1 Flash (1214) (free)** *(default)* | `deepseek-v4-1-flash-1214` | 1M | General coding, Cowork & Code, very long sessions |
 | **GLM 5.3 Flash (free)** | `z-ai-glm-5-3-flash` | 1M | Fast agentic tool loops & long sessions |
 | **DeepSeek V4.1 Flash Uncensored (free)** | `deepseek-v4-1-flash-uncensored` | 524K | Uncensored long-context work |
 | **Qwen 3.8 27B (free)** | `qwen-3-8-27b` | 262K | Strong reasoning under 135 KB |
 | **GLM 5.2 (free)** | `zai-org-glm-5.2` | 1M | Strong reasoning under 135 KB |
 
-All 25 free models (sorted strongest-first) and 97 `(credit)` models are listed in [`src/lib/models.mjs`](src/lib/models.mjs).
+The current free and `(credit)` models are listed in [`src/lib/models.mjs`](src/lib/models.mjs).
 
 ### Updating models when Venice adds new ones
 
-Fetch the latest live catalogue directly from Venice (free models sorted strongest-first, then credit models) and update your isolated Claude settings in one step:
+The updater fetches both the web catalogue and the ad-hoc picker. Each matched entry stores an `adHocId`. For example, plain chat uses `deepseek-v4-1-flash-1214` and ad-hoc uses `deepseek-v4-1-flash`. Existing clients can keep the shorter ID. If either fetch fails, the current catalogue stays in place.
 
 ```sh
-node src/update-models.mjs && node src/sync.mjs
-# preview changes without writing:
-node src/update-models.mjs --dry-run
+npm run update-models -- --dry-run  # preview
+npm run update-models               # refresh both lists
+npm run sync                        # refresh isolated Claude settings if needed
 ```
 
 Then restart `node src/proxy.mjs` (and in Claude Desktop, click **Open → Save** on the Gateway banner or reopen `claude-desktop-venice`).
@@ -146,8 +145,8 @@ All environment variables are optional:
 | `VENICE_WEB_HOST` | `127.0.0.1` | Bind address |
 | `VENICE_WEB_CONFIG_DIR` | `~/.config/opencode/venice-web` | Directory holding `session.json` |
 | `VENICE_WEB_SESSION` | `<config dir>/session.json` | Custom session file path |
-| `VENICE_WEB_ANTHROPIC_MODEL` | `deepseek-v4-1-flash` | Free Venice model mapped to built-in `claude-*` names |
-| `VENICE_WEB_ANTHROPIC_SMALL_MODEL` | `deepseek-v4-1-flash` | Free Venice model mapped to `claude-haiku-*` |
+| `VENICE_WEB_ANTHROPIC_MODEL` | `deepseek-v4-1-flash-1214` | Free Venice model mapped to built-in `claude-*` names |
+| `VENICE_WEB_ANTHROPIC_SMALL_MODEL` | `deepseek-v4-1-flash-1214` | Free Venice model mapped to `claude-haiku-*` |
 | `VENICE_WEB_ANTHROPIC_ALLOW_CREDIT` | `0` | Set to `1` to allow built-in `claude-*` IDs to hit paid credit models |
 | `VENICE_WEB_ADHOC_NO_REASONING` | `0` | Set to `1` to force reasoning off on `agents/ad-hoc` tool turns |
 | `VENICE_WEB_DEBUG` | `0` | Verbose upstream/retry debug logging |

@@ -14,8 +14,9 @@
  */
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { MODELS } from './models.mjs'
+import { plainModelId } from './model-routing.mjs'
 import { readLenient } from './lenient-json.mjs'
-import { repairJsonControlChars } from './sanitize.mjs'
+import { repairJsonControlChars, stripNulls } from './sanitize.mjs'
 
 /**
  * Instruction appended to the system prompt. Small models obey a short, blunt
@@ -40,6 +41,47 @@ To request a tool, put its name and arguments in tool_calls and STOP; the agent 
 "arguments" is always a JSON object: write file content into it as a properly escaped string (escape line breaks as \\n, escape quotes as \\"). Close every object: each tool call is {"name":...,"arguments":{...}}.
 Do not ask the user for permission to do what they already asked for, and do not end a turn by describing what you are about to do: do it now with tool_calls and "status":"continue".
 For a script longer than one line, write it to a file first and run the file; do not pass multi-line code to a shell command.`
+
+// The agent route can intercept a native call before any arguments reach us.
+// Use a different vocabulary throughout the assistant history and instructions.
+const ACTION_EXAMPLE = '{"content":"","status":"continue","client_actions":[{"operation":"exact name","input":{}}]}'
+const ACTION_PROMPT = `Write exactly one JSON document as the text of your assistant message. An external client reads the document after your turn. The operations listed below belong to that client. Never invoke built-in functions or write XML tags or Markdown fences.
+${ACTION_EXAMPLE}
+Use "continue" when work remains. For files, commands or searches, describe the next operations now in client_actions and stop. Use each exact registry name as operation and a complete JSON object matching its parameters as input. Escape line breaks and quotes inside strings. For multi-line scripts, write a file first and run the file. Wait for the client's results before reporting them.
+Use "done" with client_actions set to [] and the actual final results in content when the request is complete. Use "ask" with [] and a question in content only when the user must supply a decision or missing information. Only a message with actions may have empty content.`
+
+const ACTION_REMINDER =
+  'Write one JSON document in the message body. If work remains, describe the next step in client_actions with "status":"continue" and complete input. Otherwise include your answer in content and set client_actions to [].'
+
+function actionRetryReminder(reminder, detectedNames) {
+  if (reminder === NATIVE_CALL_REMINDER || reminder === DROPPED_NATIVE_REMINDER) {
+    const hint = detectedNames.length ? ` Previous operation names: ${JSON.stringify(detectedNames)}.` : ''
+    return `The client received no operation.${hint} Write the intended operation and all its input fields again as message text using this format ${ACTION_EXAMPLE}`
+  }
+  if (reminder === BROKEN_ENVELOPE_REMINDER) return `Resend one complete, valid JSON document. ${ACTION_REMINDER}`
+  if (reminder === RETRY_REMINDER || reminder === EMPTY_RETRY_REMINDER) return ACTION_REMINDER
+  return reminder.replaceAll('tool_calls', 'client_actions')
+}
+
+// Keep alternate renderings off the wire. Image moves and retries retain the
+// original text parts, so only proxy-created parts can be rendered differently.
+const agentText = new WeakMap()
+
+function outputText(text, alternative) {
+  const part = { type: 'output_text', text, annotations: [] }
+  if (alternative) agentText.set(part, stripNulls(alternative))
+  return part
+}
+
+export function withAdHocToolGuard(request) {
+  const instructions = agentText.get(request.systemPrompt)
+  if (!instructions) return request
+  const messages = request.messages.map((message) => ({
+    ...message,
+    content: message.content.map((part) => agentText.has(part) ? { ...part, text: agentText.get(part) } : part),
+  }))
+  return { ...request, systemPrompt: { ...request.systemPrompt, instructions }, messages }
+}
 
 /** Appended as the last user message; see docs/PROTOCOL.md ("format reminder"). */
 export const REMINDER_FIRST_TURN =
@@ -225,16 +267,18 @@ export function preferAnswer(candidate, current, { replaceAnswer = false } = {})
   const candidateOk = !!candidate.tool_calls && !candidate.problems?.length
   const currentOk = !!current?.tool_calls && !current?.problems?.length
   if (candidateOk !== currentOk) return candidateOk
-  if (candidate.tool_calls && !current?.tool_calls) return true
-  if (!candidate.tool_calls && current?.tool_calls) return false
+  const candidateText = (candidate.content ?? '').trim()
+  const currentText = (current?.content ?? '').trim()
+  if ((current?.serverLoop || current?.invalidActions) && !candidateText && !candidate.tool_calls) return false
+  // Remaining calls have validation errors. Prefer usable text over an invalid batch.
+  if (candidate.tool_calls && !current?.tool_calls) return !currentText
+  if (!candidate.tool_calls && current?.tool_calls) return Boolean(candidateText)
   if (candidate.tool_calls && current?.tool_calls) {
     const candidateProblems = candidate.problems?.length ?? 0
     const currentProblems = current?.problems?.length ?? 0
     if (candidateProblems !== currentProblems) return candidateProblems < currentProblems
     return false
   }
-  const candidateText = (candidate.content ?? '').trim()
-  const currentText = (current?.content ?? '').trim()
   if (candidateText && !currentText) return true
   if (!candidateText && currentText) return false
   if (candidate.brokenEnvelope !== current?.brokenEnvelope) return !candidate.brokenEnvelope
@@ -283,7 +327,7 @@ export function buildJudgeRequest(body, message, model) {
     `AGENT REPLY (declared status: ${message.status ?? 'none'}):\n${tail((message.content ?? '').trim(), 3000) || '(empty)'}`,
   ].join('\n\n')
   return {
-    modelId: model,
+    modelId: plainModelId(model),
     systemPrompt: { instructions: JUDGE_PROMPT },
     messages: [
       {
@@ -364,7 +408,7 @@ export function normalizeToolName(name, available) {
   if (available.has(candidate)) return candidate
   const lower = candidate.toLowerCase()
   for (const tool of available) if (tool.toLowerCase() === lower) return tool
-  const alias = TOOL_ALIASES[candidate] ?? TOOL_ALIASES[lower]
+  const alias = Object.hasOwn(TOOL_ALIASES, lower) ? TOOL_ALIASES[lower] : undefined
   if (alias) {
     if (available.has(alias)) return alias
     for (const tool of available) if (tool.toLowerCase() === alias) return tool
@@ -372,27 +416,9 @@ export function normalizeToolName(name, available) {
   if (lower === 'shell') {
     for (const tool of available) if (tool.toLowerCase() === 'bash') return tool
   }
-  let best = null
-  let score = Infinity
-  for (const tool of available) {
-    const d = editDistance(lower, tool.toLowerCase())
-    if (d < score) { score = d; best = tool }
-  }
-  if (best && score <= Math.max(1, Math.floor(lower.length / 3))) return best
+  // Similar names can denote opposite operations, especially under a long MCP prefix.
+  // Leave unknown names intact so inspectCalls can request a corrected call.
   return candidate
-}
-
-/** Plain Levenshtein distance, for near-miss tool names. */
-export function editDistance(a, b) {
-  let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
-  for (let i = 1; i <= a.length; i++) {
-    const row = [i]
-    for (let j = 1; j <= b.length; j++) {
-      row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
-    }
-    prev = row
-  }
-  return prev[b.length]
 }
 
 /**
@@ -600,7 +626,8 @@ export function isCompactionNoToolsRequest(body) {
  * @returns {{ request: object, toolNames: Set<string>, toolSchemas: Map<string, object>, emulatedTools: boolean, compaction: boolean, images: {mediaId: string, mimeType: string, data: Buffer}[] }}
  */
 export function toVeniceRequest(body) {
-  if (!MODELS[body.model]) {
+  let targetModel = plainModelId(body.model)
+  if (!Object.hasOwn(MODELS, targetModel)) {
     throw new Error(`unknown model: ${body.model}. Known: ${Object.keys(MODELS).join(', ')}`)
   }
   if (!Array.isArray(body.messages) || body.messages.length === 0) throw new Error('messages must not be empty')
@@ -617,6 +644,7 @@ export function toVeniceRequest(body) {
   }
 
   const instructions = []
+  let agentInstructions
   const messages = []
   // Only the newest user message carries its images as images: in a tool loop
   // that is the message that asked for the work, so the picture stays visible
@@ -635,6 +663,7 @@ export function toVeniceRequest(body) {
 
     let role = message.role
     let content = text
+    let alternative
 
     if (message.role === 'tool') {
       // Tool results travel as a user message in the agent's own envelope shape.
@@ -651,18 +680,20 @@ export function toVeniceRequest(body) {
       // Skip bare "(empty reply)" fallback placeholders from earlier turns so
       // they do not poison the conversation and trigger repeated empty replies.
       if (!calls.length && text.trim() === EMPTY_MARKER) continue
-      content = JSON.stringify({
-        content: text,
-        status: calls.length ? 'continue' : 'done',
-        tool_calls: calls.map((call) => ({
-          id: call.id,
-          name: call.function?.name,
-          arguments: safeJson(call.function?.arguments),
-        })),
-      })
+      const status = calls.length ? 'continue' : 'done'
+      const history = calls.map((call) => ({
+        id: call.id,
+        name: call.function?.name,
+        arguments: safeJson(call.function?.arguments),
+      }))
+      content = JSON.stringify({ content: text, status, tool_calls: history })
+      if (tools.length) {
+        const actions = history.map(({ id, name, arguments: input }) => ({ id, operation: name, input }))
+        alternative = JSON.stringify({ content: text, status, client_actions: actions })
+      }
     }
 
-    const parts = [{ type: 'output_text', text: content, annotations: [] }]
+    const parts = [outputText(content, alternative)]
     // the image parts go first, the order the web client uses
     if (index === newestUser) parts.unshift(...images.map((image) => ({ type: 'input_image', media_id: image.mediaId, detail: 'auto' })))
     messages.push({
@@ -688,9 +719,11 @@ export function toVeniceRequest(body) {
   if (typeof choice === 'object') choice = choice.function?.name ?? 'auto'
 
   if (tools.length) {
-    instructions.push(
-      `${TOOL_PROMPT}\nTool choice: ${JSON.stringify(choice)}.\nAvailable tools:\n${serializeToolsForPrompt(tools)}`,
-    )
+    const registry = serializeToolsForPrompt(tools)
+    const selection = JSON.stringify(choice)
+    agentInstructions = [...instructions, `${ACTION_PROMPT}\nOperation choice: ${selection}.\nClient registry:\n${registry}`]
+      .filter(Boolean).join('\n\n')
+    instructions.push(`${TOOL_PROMPT}\nTool choice: ${selection}.\nAvailable tools:\n${registry}`)
     const last = messages[messages.length - 1]
     const lastText = last?.content?.find((part) => part.type === 'output_text')?.text
     const afterToolResult = typeof lastText === 'string' && lastText.startsWith('{"tool_result"')
@@ -700,22 +733,25 @@ export function toVeniceRequest(body) {
       type: 'message',
       status: 'completed',
       role: 'user',
-      content: [{ type: 'output_text', text: `(format reminder) ${reminder}`, annotations: [] }],
+      content: [outputText(`(format reminder) ${reminder}`, `(format reminder) ${ACTION_REMINDER}`)],
     })
   }
 
-  let targetModel = body.model
-  if (compaction && (MODELS[targetModel]?.context ?? 0) < 1_000_000 && MODELS['deepseek-v4-1-flash']) {
-    const estimated = countTokens(JSON.stringify(messages))
-    if (estimated > (MODELS[targetModel]?.context ?? 0) * 0.8) {
-      targetModel = 'deepseek-v4-1-flash'
+  if (compaction && MODELS[targetModel].context < 1_000_000) {
+    const large = plainModelId('deepseek-v4-1-flash')
+    const candidate = MODELS[large]
+    const canUpgrade = candidate?.adHocId && !candidate.credit && candidate.context >= 1_000_000
+    if (canUpgrade && countTokens(JSON.stringify(messages)) > MODELS[targetModel].context * 0.8) {
+      targetModel = large
     }
   }
 
+  const systemPrompt = { instructions: instructions.filter(Boolean).join('\n\n') }
+  if (agentInstructions) agentText.set(systemPrompt, stripNulls(agentInstructions))
   return {
     request: {
       modelId: targetModel,
-      systemPrompt: { instructions: instructions.filter(Boolean).join('\n\n') },
+      systemPrompt,
       messages: withImagesLast(messages),
       tools: [],
       clientTools: [],
@@ -782,7 +818,7 @@ export function toPlainChatRequest(veniceRequest, { userId = '', temperature, to
  * the same text appended to the system prompt (measured 4/4 vs 1/4 when the
  * format reminder was tuned the same way).
  */
-export function withRetryReminder(request, reminder = RETRY_REMINDER) {
+export function withRetryReminder(request, reminder = RETRY_REMINDER, detectedNames = []) {
   return {
     ...request,
     messages: withImagesLast([
@@ -792,7 +828,7 @@ export function withRetryReminder(request, reminder = RETRY_REMINDER) {
         type: 'message',
         status: 'completed',
         role: 'user',
-        content: [{ type: 'output_text', text: `(act reminder) ${reminder}`, annotations: [] }],
+        content: [outputText(`(act reminder) ${reminder}`, `(act reminder) ${actionRetryReminder(reminder, detectedNames)}`)],
       },
     ]),
   }
@@ -1256,6 +1292,37 @@ export function extractEnvelopes(text) {
   return { content: stripToolMarkup(parts.join('\n')), tool_calls, sawEnvelope, brokenEnvelope, status }
 }
 
+// Accept an action batch only as one complete assistant document. Never
+// salvage a nested example, a partial operation, or part of a mixed batch.
+export function parseAdHocToolReply(text) {
+  if (!/"client_actions"\s*:/.test(text)) return parseToolReply(text)
+  const invalid = { content: '', tool_calls: null, sawEnvelope: false, brokenEnvelope: true, invalidActions: true }
+  const raw = text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1')
+  let document
+  try {
+    document = JSON.parse(repairJsonControlChars(raw))
+  } catch {
+    return invalid
+  }
+  if (!isPlainObject(document) || Object.hasOwn(document, 'tool_calls')) return invalid
+  const { content, status, client_actions: actions } = document
+  if (typeof content !== 'string' || !STATUSES.has(status) || !Array.isArray(actions)) return invalid
+  if ((status === 'continue') !== (actions.length > 0)) return invalid
+  const calls = []
+  for (const action of actions) {
+    if (!isPlainObject(action) || typeof action.operation !== 'string' || !action.operation.trim() ||
+        !isPlainObject(action.input)) return invalid
+    calls.push(buildCall({ name: action.operation, arguments: action.input }))
+  }
+  return {
+    content: stripToolMarkup(content),
+    status,
+    tool_calls: calls.length ? calls : null,
+    sawEnvelope: true,
+    brokenEnvelope: false,
+  }
+}
+
 /**
  * Turns a raw model reply into `{ content, tool_calls, sawEnvelope, brokenEnvelope, status }`.
  * `sawEnvelope: false` means the model ignored the format entirely.
@@ -1347,7 +1414,7 @@ export function inspectCalls(message, schemas) {
       continue
     }
     const required = Array.isArray(schemas.get(name)?.required) ? schemas.get(name).required : []
-    const missing = required.filter((key) => !(key in args))
+    const missing = required.filter((key) => !Object.hasOwn(args, key))
     if (missing.length) message.problems.push(`${name}: missing required argument ${missing.map((key) => `"${key}"`).join(', ')}`)
   }
   message.tool_calls = dedupeCalls(message.tool_calls)

@@ -1,6 +1,7 @@
 import test from 'node:test'
+import { MODELS } from '../src/lib/models.mjs'
 import assert from 'node:assert/strict'
-import { collectPlainChatStream, collectStream, hasRepetitionLoop } from '../src/lib/server.mjs'
+import { collectPlainChatStream, collectStream, hasRepetitionLoop, openaiChunks, sendChatOnce } from '../src/lib/server.mjs'
 import {
   DROPPED_NATIVE_REMINDER,
   EMPTY_MARKER,
@@ -8,6 +9,7 @@ import {
   countTokens,
   dedupeCalls,
   isCompactionNoToolsRequest,
+  parseAdHocToolReply,
   parseNativeCalls,
   preferAnswer,
   serializeToolsForPrompt,
@@ -16,6 +18,8 @@ import {
   toPlainChatRequest,
   toVeniceRequest,
   stripToolMarkup,
+  withAdHocToolGuard,
+  withRetryReminder,
 } from '../src/lib/emulate.mjs'
 
 const sse = (events, { close = true } = {}) => {
@@ -112,7 +116,7 @@ test('collectStream lets a short recovery through', async () => {
   assert.match(state.text, /status/)
 })
 
-test('collectStream reads a loop to the end when stopping is off (last retry)', async () => {
+test('collectStream reads a loop to the end when stopping is off', async () => {
   const events = [...step(0), ...step(1), ...step(2), ...step(3), ...step(4), ...message(5, 'gave up')]
   const state = await drain(collectStream(sse(events).body, mapping, chunk, { stopServerLoop: false }))
   assert.equal(state.serverLoop, false)
@@ -510,7 +514,8 @@ test('toVeniceRequest strips tools on /compact summarization requests and upgrad
   })
   assert.equal(huge.compaction, true)
   assert.equal(huge.emulatedTools, false)
-  assert.equal(huge.request.modelId, 'deepseek-v4-1-flash')
+  assert.equal(MODELS[huge.request.modelId].adHocId, 'deepseek-v4-1-flash')
+  assert.ok(MODELS[huge.request.modelId].context >= 1_000_000)
 })
 
 test('countTokens accounts for non-ASCII (Persian) characters realistically', () => {
@@ -518,4 +523,165 @@ test('countTokens accounts for non-ASCII (Persian) characters realistically', ()
   const fa = countTokens('سلام دنیای من '.repeat(100))
   assert.ok(en > 300 && en < 450, `unexpected English token estimate: ${en}`)
   assert.ok(fa > en * 2, `expected Persian estimate (${fa}) to be much higher than English (${en})`)
+})
+
+const toolBody = {
+  model: 'deepseek-v4-1-flash',
+  messages: [{ role: 'user', content: 'check' }],
+  tools: [{ type: 'function', function: { name: 'Bash', parameters: { type: 'object', required: ['command'] } } }],
+}
+const toolStream = (events, send, signal) =>
+  openaiChunks(toolBody, toVeniceRequest(toolBody), sse(events).body, signal, { send })
+const toolReply = (args) => message(0, JSON.stringify({
+  content: '', status: 'continue', tool_calls: [{ name: 'Bash', arguments: args }],
+}))
+const agentReply = (events) => ({ mode: 'agent', response: { ok: true, body: sse(events).body } })
+
+test('a late Unrecognized detection on .done is retried and only the repaired call is forwarded', async () => {
+  const events = [
+    { type: 'veniceai:tool_call_generation.done', detected_tools: [{ type: 'Unrecognized', name: 'Bash' }] },
+    ...toolReply({ command: 'stale' }),
+  ]
+  const output = await Array.fromAsync(toolStream(events, async (request) => {
+    assert.equal(request.reasoningMode, 'disabled')
+    return agentReply(toolReply({ command: 'fixed' }))
+  }))
+  const calls = output.flatMap((part) => part.choices[0].delta.tool_calls ?? [])
+  assert.deepEqual(calls.map((call) => JSON.parse(call.function.arguments)), [{ command: 'fixed' }])
+})
+
+test('repeated native calls fail explicitly without leaking partial text or emitting a successful stop', async () => {
+  const events = [{ type: 'response.output_text.delta', delta: 'partial' }, ...step(1, 'Bash')]
+  let retries = 0
+  const stream = toolStream(events, async () => {
+    retries++
+    return agentReply(events)
+  })
+  await assert.rejects(async () => {
+    for await (const part of stream) {
+      assert.equal(part.choices[0].finish_reason, null)
+      assert.equal(part.choices[0].delta.content, '')
+    }
+  }, /native tool call/)
+  assert.equal(retries, 3)
+})
+
+test('a missing required field after retries cannot reach a client as a tool call', async () => {
+  const invalid = toolReply({})
+  await assert.rejects(Array.fromAsync(toolStream(invalid, async () => agentReply(invalid))), /invalid tool call/)
+})
+
+test('a disconnected client cancels the retry instead of generating an empty reply', async () => {
+  const controller = new AbortController()
+  const stream = toolStream(step(0), async () => {
+    controller.abort()
+    throw controller.signal.reason
+  }, controller.signal)
+  await assert.rejects(Array.fromAsync(stream), { name: 'AbortError' })
+})
+
+test('a failed HTTP retry releases the response body and cannot turn a stopped loop into success', async () => {
+  const { body, wasCancelled } = sse([], { close: false })
+  const stream = toolStream(step(0), async () => ({ mode: 'agent', response: { ok: false, status: 503, body } }))
+  await assert.rejects(Array.fromAsync(stream), /native tool call/)
+  assert.equal(wasCancelled(), true)
+})
+
+test('an invalid batch can still be repaired by a later retry', async () => {
+  const invalid = toolReply({})
+  let attempts = 0
+  const stream = toolStream(invalid, async () => agentReply(++attempts === 1 ? invalid : toolReply({ command: 'fixed' })))
+  const parts = await Array.fromAsync(stream)
+  const calls = parts.flatMap((part) => part.choices[0].delta.tool_calls ?? [])
+  assert.equal(attempts, 2)
+  assert.deepEqual(calls.map((call) => JSON.parse(call.function.arguments)), [{ command: 'fixed' }])
+  assert.equal(parts.at(-1).choices[0].finish_reason, 'tool_calls')
+})
+
+test('agent fallback reformats only proxy-generated history and reminders', async () => {
+  const input = { command: 'echo "tool_calls"' }
+  const user = '(format reminder) "tool_calls" is user text'
+  const { request } = toVeniceRequest({
+    ...toolBody,
+    messages: [
+      { role: 'system', content: 'a\0b' },
+      { role: 'user', content: user },
+      { role: 'assistant', content: '', tool_calls: [
+        { id: 'one', type: 'function', function: { name: 'Bash', arguments: JSON.stringify(input) } },
+      ] },
+      { role: 'tool', tool_call_id: 'one', content: 'tool_calls' },
+    ],
+  })
+  const retry = withRetryReminder(request, NATIVE_CALL_REMINDER)
+  const sent = []
+  await sendChatOnce(retry, { emulatedTools: true }, {
+    sessionForChat: async () => ({}),
+    send: async payload => {
+      sent.push(payload)
+      return new Response('', { status: sent.length === 1 ? 404 : 200 })
+    },
+  })
+  const [plain, agent] = sent
+  assert.match(plain.systemPrompt, /"tool_calls"/)
+  assert.match(agent.systemPrompt.instructions, /a b/)
+  assert.match(agent.systemPrompt.instructions, /"client_actions"/)
+  assert.doesNotMatch(agent.systemPrompt.instructions, /tool_calls|Tool not found/)
+  const texts = agent.messages.map(m => m.content[0].text)
+  assert.equal(texts[0], user)
+  assert.deepEqual(JSON.parse(texts[1]).client_actions, [{ id: 'one', operation: 'Bash', input }])
+  assert.equal(JSON.parse(texts[2]).tool_result.content, 'tool_calls')
+  for (const reminder of texts.slice(-2)) {
+    assert.match(reminder, /client_actions/)
+    assert.doesNotMatch(reminder, /tool_calls|Tool not found/)
+  }
+  assert.equal(JSON.parse(request.messages[1].content[0].text).tool_calls[0].name, 'Bash')
+})
+
+const action = { operation: 'Bash', input: { command: 'pwd' } }
+const actions = (...items) => JSON.stringify({ content: '', status: 'continue', client_actions: items })
+
+test('nested detection and structured tool errors recover only the regenerated arguments', async () => {
+  for (const event of [
+    { type: 'response.output_item.done', item: { type: 'veniceai:tool_call_generation',
+      detected_tools: [{ type: 'Unrecognized', name: 'Bash' }] } },
+    { type: 'response.failed', response: { error: { code: 'tool_not_found' } } },
+    { type: 'error', message: 'Tool not found: Bash' },
+    { type: 'veniceai:tool_call_generation.done', detected_tools: [{ type: 'Unrecognized' }] },
+  ]) {
+    const initial = [{ type: 'response.output_text.delta', delta: 'partial' }, event]
+    const parts = await Array.fromAsync(toolStream(initial, async request => {
+      assert.equal(request.reasoningMode, 'disabled')
+      const reminder = withAdHocToolGuard(request).messages.at(-1).content[0].text
+      if (event.item) assert.match(reminder, /"Bash"/)
+      assert.match(reminder, /client_actions/)
+      return agentReply(message(1, actions(action)))
+    }))
+    const calls = parts.flatMap(part => part.choices[0].delta.tool_calls ?? [])
+    assert.deepEqual(calls.map(call => call.function), [{ name: 'Bash', arguments: '{"command":"pwd"}' }])
+    assert.equal(parts.at(-1).choices[0].finish_reason, 'tool_calls')
+  }
+})
+
+test('incomplete, mixed or quoted action batches never execute a subset', async () => {
+  for (const text of [
+    actions(action).slice(0, -2),
+    actions(action, { operation: 'Bash' }),
+    actions(action).replace('continue', 'done'),
+    actions(action).replace('"content"', '"tool_calls":[],"content"'),
+    'Example: ' + actions(action),
+  ]) {
+    const parsed = parseAdHocToolReply(text)
+    assert.equal(parsed.tool_calls, null)
+    assert.equal(parsed.brokenEnvelope, true)
+  }
+  const invalid = message(0, actions(action, { operation: 'Bash', input: {} }))
+  await assert.rejects(Array.fromAsync(toolStream(invalid, async () => agentReply(invalid))), /invalid tool call/)
+})
+
+test('an ordinary answer discussing Tool not found is preserved', () => {
+  const text = JSON.stringify({ content: 'Tool not found', status: 'done', client_actions: [] })
+  const parsed = parseAdHocToolReply(text)
+  assert.equal(parsed.content, 'Tool not found')
+  assert.equal(parsed.tool_calls, null)
+  assert.equal(parsed.status, 'done')
 })

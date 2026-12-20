@@ -643,3 +643,18 @@ test('preferAnswer: with replaceAnswer a real retry answer replaces the first on
   assert.equal(preferAnswer(emptyEnvelope(), first, { replaceAnswer: true }), false)
   assert.equal(preferAnswer({ ...retry, sawEnvelope: false }, first, { replaceAnswer: true }), false)
 })
+
+test('a missing read tool must not be rewritten into an unrelated operation', () => {
+  const name = 'mcp__drive__get_file'
+  const msg = parseToolReply(JSON.stringify({ content: '', tool_calls: [{ name, arguments: { id: 'example' } }] }))
+  inspectCalls(msg, new Map([['mcp__drive__delete_file', { required: ['id'] }]]))
+  assert.equal(msg.tool_calls[0].function.name, name)
+  assert.deepEqual(msg.problems, ['there is no tool named "mcp__drive__get_file"'])
+})
+
+test('a final answer beats a tool call with invalid arguments in either order', () => {
+  const invalid = checked('{"content":"","tool_calls":[{"name":"shell","arguments":{}}]}')
+  const done = answerEnvelope('done')
+  assert.equal(preferAnswer(invalid, done), false)
+  assert.equal(preferAnswer(done, invalid), true)
+})

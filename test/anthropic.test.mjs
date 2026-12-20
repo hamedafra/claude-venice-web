@@ -9,7 +9,7 @@ import {
   resolveAnthropicModel,
   toAnthropicModelId,
 } from '../src/lib/anthropic.mjs'
-import { DEFAULT_MODEL } from '../src/lib/models.mjs'
+import { DEFAULT_MODEL, MODELS } from '../src/lib/models.mjs'
 
 test('anthropicModelList exposes all Venice models with reasoning-aware claude IDs, free first then credit', () => {
   const list = anthropicModelList()
@@ -20,7 +20,7 @@ test('anthropicModelList exposes all Venice models with reasoning-aware claude I
   assert.match(list.data[0].id, /^claude-mythos-venice-[0-9a-f]{8}\[1m\]$/)
   assert.match(toAnthropicModelId('deepseek-v4-1-flash-uncensored'), /^claude-mythos-venice-[0-9a-f]{8}\[1m\]$/)
   assert.match(toAnthropicModelId('venice-uncensored-1-2'), /^claude-venice-[0-9a-f]{8}$/)
-  assert.equal(list.data[0].display_name, 'DeepSeek V4.1 Flash (1017) (free)')
+  assert.equal(list.data[0].display_name, MODELS[DEFAULT_MODEL].name.replace('(web)', '(free)'))
   const noReasoning = list.data.find((m) => m.display_name.startsWith('Venice Uncensored 1.2'))
   assert.ok(noReasoning)
   assert.match(noReasoning.id, /^claude-venice-[0-9a-f]{8}$/)
@@ -43,12 +43,12 @@ test('resolveAnthropicModel maps claude-* names to free Venice models by default
   assert.equal(resolveAnthropicModel('claude-sonnet-4-6'), DEFAULT_MODEL)
   assert.equal(resolveAnthropicModel('claude-haiku-4-5-20251001'), DEFAULT_MODEL)
   // opaque claude-venice-<hex> IDs from the Claude Desktop dropdown map 1:1
-  assert.equal(resolveAnthropicModel(toAnthropicModelId('deepseek-v4-1-flash')), 'deepseek-v4-1-flash')
+  assert.equal(resolveAnthropicModel(toAnthropicModelId('deepseek-v4-1-flash')), DEFAULT_MODEL)
   assert.equal(resolveAnthropicModel(toAnthropicModelId('z-ai-glm-5-3-flash')), 'z-ai-glm-5-3-flash')
   assert.equal(resolveAnthropicModel(toAnthropicModelId('zai-org-glm-5.2')), 'zai-org-glm-5.2')
   assert.equal(resolveAnthropicModel(toAnthropicModelId('claude-opus-5-5')), 'claude-opus-5-5')
   // explicit non-claude Venice models pass straight through
-  assert.equal(resolveAnthropicModel('deepseek-v4-1-flash'), 'deepseek-v4-1-flash')
+  assert.equal(resolveAnthropicModel('deepseek-v4-1-flash'), DEFAULT_MODEL)
   assert.equal(resolveAnthropicModel('qwen-3-8-27b'), 'qwen-3-8-27b')
   // explicit credit: prefix unlocks credit claude models intentionally
   assert.equal(resolveAnthropicModel('credit:claude-opus-5-5'), 'claude-opus-5-5')
