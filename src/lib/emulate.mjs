@@ -58,6 +58,19 @@ const ACTION_REMINDER =
 const DEEPSEEK_ACTION_REMINDER =
   `Return a JSON document as the entire assistant message. Start your answer with {"content": and finish it with }. For the next step, fill in ${ACTION_EXAMPLE} with the actual name and complete input. The client handles these actions after reading your text. If finished or asking a question, use "done" or "ask" with your text in content and an empty client_actions array.`
 
+// Implicit path searches can trigger a native Glob call even with the
+// generic JSON example. Only describe a Glob contract the client advertised.
+function agentFormatReminder(model, reasoning, choice, tools) {
+  if (model.adHocId !== 'deepseek-v4-1-flash' || reasoning === 'disabled') return ACTION_REMINDER
+  const canUseGlob = ['auto', 'required', 'Glob'].includes(choice) &&
+    tools.some(({ function: fn }) => fn.name === 'Glob' && fn.parameters?.properties?.pattern?.type === 'string')
+  if (!canUseGlob) return DEEPSEEK_ACTION_REMINDER
+  return DEEPSEEK_ACTION_REMINDER +
+    ' When requesting a file name search, format the whole message like this, substituting the requested pattern and any other required fields: ' +
+    '{"content":"","status":"continue","client_actions":[{"operation":"Glob","input":{"pattern":"<pattern>"}}]}. ' +
+    'After reasoning, start directly with the opening brace. The external client reads only your text.'
+}
+
 function actionRetryReminder(reminder, detectedNames) {
   if (reminder === NATIVE_CALL_REMINDER || reminder === DROPPED_NATIVE_REMINDER) {
     const hint = detectedNames.length ? ` Previous operation names: ${JSON.stringify(detectedNames)}.` : ''
@@ -733,9 +746,7 @@ export function toVeniceRequest(body) {
     const last = messages[messages.length - 1]
     const lastText = last?.content?.find((part) => part.type === 'output_text')?.text
     const afterToolResult = typeof lastText === 'string' && lastText.startsWith('{"tool_result"')
-    const agentReminder = MODELS[targetModel].adHocId === 'deepseek-v4-1-flash' && reasoning.reasoningMode !== 'disabled'
-      ? DEEPSEEK_ACTION_REMINDER
-      : ACTION_REMINDER
+    const agentReminder = agentFormatReminder(MODELS[targetModel], reasoning.reasoningMode, choice, tools)
     const reminder = last?.role === 'user' && afterToolResult ? REMINDER_AFTER_TOOL : REMINDER_FIRST_TURN
     messages.push({
       id: randomUUID(),

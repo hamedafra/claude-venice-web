@@ -611,6 +611,27 @@ test('DeepSeek reasoning turns carry the JSON example on the first attempt witho
   assert.doesNotMatch(withAdHocToolGuard(other.request).messages.at(-1).content[0].text, /Start your answer/)
 })
 
+test('DeepSeek only describes client-side Glob when its schema and tool choice allow it', () => {
+  const parameters = { type: 'object', properties: { pattern: { type: 'string' } }, required: ['pattern'] }
+  const glob = { type: 'function', function: { name: 'Glob', parameters } }
+  const body = { ...toolBody, reasoning_effort: 'high', tools: [...toolBody.tools, glob] }
+  const hint = /"operation":"Glob","input":\{"pattern":"<pattern>"\}/
+  const reminder = (options = {}) => {
+    const { request } = toVeniceRequest({ ...body, ...options })
+    assert.doesNotMatch(request.messages.at(-1).content[0].text, hint)
+    return withAdHocToolGuard(request).messages.at(-1).content[0].text
+  }
+  assert.match(reminder(), hint)
+  assert.match(reminder({ reasoning_effort: 'medium', tool_choice: 'required' }), hint)
+  assert.match(reminder({ tool_choice: { type: 'function', function: { name: 'Glob' } } }), hint)
+  assert.doesNotMatch(reminder({ tool_choice: { type: 'function', function: { name: 'Bash' } } }), hint)
+  assert.doesNotMatch(reminder({ tools: toolBody.tools }), hint)
+  assert.doesNotMatch(reminder({ tools: [{ type: 'function', function: { name: 'Glob', parameters: {} } }] }), hint)
+  assert.doesNotMatch(reminder({ model: 'z-ai-glm-5-3-flash' }), hint)
+  assert.doesNotMatch(reminder({ reasoning_effort: 'none' }), hint)
+  assert.doesNotMatch(reminder({ tool_choice: 'none' }), hint)
+})
+
 test('a short agent request reformats only proxy-generated history and reminders', async () => {
   const input = { command: 'echo "tool_calls"' }
   const user = '(format reminder) "tool_calls" is user text'
