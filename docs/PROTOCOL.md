@@ -55,7 +55,7 @@ Session discovery (`GET /v1/client`) yields the active session id and account. I
 
 ## 2. Inference request
 
-The updater joins `/api/app/models` with `agentModelOptions` from `/api/inference/workflow/chat/model_options` by ID or unique display name. Plain text requests normally use the catalogue ID on `/api/inference/chat`. With a matching `adHocId`, text over 135,000 characters or a plain HTTP 400/404 uses the agent endpoint below. Multipart images always go to the agent. The proxy substitutes the agent ID on the outgoing payload only.
+The updater joins `/api/app/models` with `agentModelOptions` from `/api/inference/workflow/chat/model_options` by ID or unique display name. Every model with an `adHocId` uses the agent endpoint below from the first request, regardless of prompt length. Only the outgoing payload uses the agent ID. Models without a mapping use the catalogue ID on `/api/inference/chat` for text. Multipart input for an unmapped model returns HTTP 400 to prevent silent model substitution. Retries keep the same route. Judge requests follow the same rule using the judge model.
 
 ```
 POST https://outerface.venice.ai/api/inference/chat/agents/ad-hoc

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { MODELS, DEFAULT_MODEL } from '../src/lib/models.mjs'
 import { matchAgentModels, plainModelId } from '../src/lib/model-routing.mjs'
 import { anthropicModelList, resolveAnthropicModel, toAnthropicModelId } from '../src/lib/anthropic.mjs'
-import { toVeniceRequest, withRetryReminder } from '../src/lib/emulate.mjs'
+import { buildJudgeRequest, toVeniceRequest, withRetryReminder } from '../src/lib/emulate.mjs'
 import { sendChatOnce } from '../src/lib/server.mjs'
 import { CHAT_PATH, INFERENCE_PATH } from '../src/lib/venice.mjs'
 
@@ -74,19 +74,34 @@ function request(modelId, size) {
   return toVeniceRequest({ model: modelId, messages: [{ role: 'user', content: 'a'.repeat(size) }] }).request
 }
 
-test('map the wire ID at the 135000 character boundary and when a reminder crosses it', async () => {
+test('mapped models use ad-hoc from the first character through long sessions and retries', async () => {
   const transport = fakeTransport()
-  for (const id of [agent, plain]) {
-    const short = request(id, 135000)
-    assert.equal(short.modelId, plain)
-    await sendChatOnce(short, {}, transport)
-    await sendChatOnce(request(id, 135001), {}, transport)
-    await sendChatOnce(withRetryReminder(short), {}, transport)
-    assert.equal(short.modelId, plain)
-    assert.deepEqual(transport.sent.splice(0).map(x => [x.route, x.id]), [
-      [CHAT_PATH, plain], [INFERENCE_PATH, agent], [INFERENCE_PATH, agent],
-    ])
+  for (const id of [agent, plain, 'z-ai-glm-5-3-flash']) {
+    const expected = id === plain ? agent : id
+    const short = request(id, 1)
+    for (const turn of [short, withRetryReminder(short), request(id, 135000), request(id, 135001)]) {
+      const { mode } = await sendChatOnce(turn, {}, transport)
+      assert.equal(mode, 'agent')
+      assert.deepEqual(transport.sent.shift(), { route: INFERENCE_PATH, id: expected, images: [] })
+    }
+    assert.equal(short.modelId, plainModelId(id))
   }
+})
+
+test('only models without an agent ID use plain chat, including the judge', async () => {
+  const transport = fakeTransport()
+  const unmapped = 'qwen-3-8-27b'
+  const short = request(unmapped, 1)
+  for (const turn of [short, withRetryReminder(short), request(unmapped, 160000)]) {
+    const { mode } = await sendChatOnce(turn, {}, transport)
+    assert.equal(mode, 'plain')
+    assert.deepEqual(transport.sent.shift(), { route: CHAT_PATH, id: unmapped, images: undefined })
+  }
+  for (const id of [agent, unmapped]) {
+    const judge = buildJudgeRequest({ messages: [] }, { content: 'ok' }, id)
+    await sendChatOnce(judge, {}, transport)
+  }
+  assert.deepEqual(transport.sent.map(x => [x.route, x.id]), [[INFERENCE_PATH, agent], [CHAT_PATH, unmapped]])
 })
 
 test('multipart vision uses the agent ID without mutating the retry template', async () => {
@@ -99,15 +114,22 @@ test('multipart vision uses the agent ID without mutating the retry template', a
   assert.equal(original.modelId, plain)
 })
 
-test('a 400/404 fallback translates the ID, but unmapped text stays on plain chat', async () => {
+test('HTTP errors do not silently change the route or model', async () => {
   for (const status of [400, 404]) {
-    const transport = fakeTransport(status, 200, status)
-    await sendChatOnce(request(plain, 1), {}, transport)
+    const transport = fakeTransport(status, status)
     const unmapped = 'qwen-3-8-27b'
-    const { response } = await sendChatOnce(request(unmapped, 160000), {}, transport)
-    assert.equal(response.status, status)
+    for (const id of [plain, unmapped]) {
+      const { response } = await sendChatOnce(request(id, 1), {}, transport)
+      assert.equal(response.status, status)
+    }
     assert.deepEqual(transport.sent.map(x => [x.route, x.id]), [
-      [CHAT_PATH, plain], [INFERENCE_PATH, agent], [CHAT_PATH, unmapped],
+      [INFERENCE_PATH, agent], [CHAT_PATH, unmapped],
     ])
   }
+})
+
+test('unmapped vision cannot lose its images or silently switch models', async () => {
+  const transport = fakeTransport()
+  await assert.rejects(sendChatOnce(request('qwen-3-8-27b', 1), { images: [{}] }, transport), /ad-hoc model/)
+  assert.equal(transport.sent.length, 0)
 })

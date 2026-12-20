@@ -559,10 +559,6 @@ export async function* collectPlainChatStream(
   return state
 }
 
-// Plain chat can drop early turns in long sessions. Only switch text requests
-// to the agent when the current catalogue supplies its route-specific ID.
-const PLAIN_CHAT_MAX_CHARS = 135_000
-
 function requestChars(veniceRequest) {
   let total = (veniceRequest.systemPrompt?.instructions ?? '').length
   for (const m of veniceRequest.messages ?? []) {
@@ -578,29 +574,26 @@ export async function sendChatOnce(
   { signal, images = [], temperature, topP, emulatedTools = false } = {},
   { send = upstreamChat, sessionForChat = loadSession } = {},
 ) {
-  // Requests, including retry templates, keep the catalogue ID. Translate it
-  // only on the outgoing agent payload, after the route has been chosen.
+  // Every turn, including retries and judge calls, follows the selected
+  // model's catalogue entry. Only the outgoing agent payload uses the alias.
   const adHocId = MODELS[veniceRequest.modelId]?.adHocId
-  if (!images.length && (!adHocId || requestChars(veniceRequest) <= PLAIN_CHAT_MAX_CHARS)) {
+  if (!adHocId) {
+    if (images.length) {
+      throw new ImageRequestError(`Image input requires an ad-hoc model. ${veniceRequest.modelId} only supports plain chat here.`)
+    }
     const session = await sessionForChat().catch(() => null)
     const plainBody = toPlainChatRequest(veniceRequest, { userId: session?.uid ?? '', temperature, topP })
+    log(`  -> ${CHAT_PATH} • ${plainBody.modelId}`)
     const response = await send(plainBody, CHAT_PATH, signal)
-    if (response.ok || !adHocId || (response.status !== 400 && response.status !== 404)) {
-      return { response, mode: 'plain' }
-    }
-    const errText = await response.text().catch(() => '')
-    warn(`  ~ ${CHAT_PATH} returned HTTP ${response.status} for ${veniceRequest.modelId}, falling back to agent route: ${preview(errText, 120)}`)
+    return { response, mode: 'plain' }
   }
-  // Respect the caller's chosen `reasoningMode` (from Claude Desktop's Effort
-  // slider or OpenAI `reasoning_effort`). Optional env override
-  // `VENICE_WEB_ADHOC_NO_REASONING=1` forces reasoning off on ad-hoc tools.
-  // Multipart images require the agent endpoint even for unlisted models.
-  if (!adHocId) warn(`  ~ no agent mapping for ${veniceRequest.modelId}, image request may use Venice's default model`)
-  let agentPayload = { ...veniceRequest, modelId: adHocId ?? veniceRequest.modelId }
+
+  let agentPayload = { ...veniceRequest, modelId: adHocId }
   if (emulatedTools) agentPayload = withAdHocToolGuard(agentPayload)
   if (emulatedTools && process.env.VENICE_WEB_ADHOC_NO_REASONING === '1' && agentPayload.reasoningMode !== 'disabled') {
     agentPayload = { ...agentPayload, reasoningMode: 'disabled' }
   }
+  log(`  -> ${INFERENCE_PATH} • ${agentPayload.modelId}`)
   const response = await send(agentPayload, INFERENCE_PATH, signal, images)
   return { response, mode: 'agent' }
 }
@@ -1064,6 +1057,7 @@ async function handleChat(req, res) {
     }))
   } catch (error) {
     cleanupDisconnect()
+    if (error instanceof ImageRequestError) throw error
     return openaiError(res, error instanceof SignInError || error.signIn ? 401 : 502, error.message)
   }
 
@@ -1188,6 +1182,7 @@ async function handleAnthropicMessages(req, res) {
     }))
   } catch (error) {
     cleanupDisconnect()
+    if (error instanceof ImageRequestError) throw error
     const isAuth = error instanceof SignInError || error.signIn
     return anthropicError(res, isAuth ? 401 : 502, error.message, isAuth ? 'authentication_error' : 'api_error')
   }

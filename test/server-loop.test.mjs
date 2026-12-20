@@ -598,7 +598,7 @@ test('an invalid batch can still be repaired by a later retry', async () => {
   assert.equal(parts.at(-1).choices[0].finish_reason, 'tool_calls')
 })
 
-test('agent fallback reformats only proxy-generated history and reminders', async () => {
+test('a short agent request reformats only proxy-generated history and reminders', async () => {
   const input = { command: 'echo "tool_calls"' }
   const user = '(format reminder) "tool_calls" is user text'
   const { request } = toVeniceRequest({
@@ -618,11 +618,12 @@ test('agent fallback reformats only proxy-generated history and reminders', asyn
     sessionForChat: async () => ({}),
     send: async payload => {
       sent.push(payload)
-      return new Response('', { status: sent.length === 1 ? 404 : 200 })
+      return new Response('')
     },
   })
-  const [plain, agent] = sent
-  assert.match(plain.systemPrompt, /"tool_calls"/)
+  assert.equal(sent.length, 1)
+  const [agent] = sent
+  assert.match(retry.systemPrompt.instructions, /"tool_calls"/)
   assert.match(agent.systemPrompt.instructions, /a b/)
   assert.match(agent.systemPrompt.instructions, /"client_actions"/)
   assert.doesNotMatch(agent.systemPrompt.instructions, /tool_calls|Tool not found/)

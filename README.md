@@ -11,7 +11,7 @@ Claude Code / Claude Desktop ──HTTP──> 127.0.0.1:3456 ──HTTPS + sess
                                  venice.ai web models (free + optional credit)
 ```
 
-> Built on top of [CanArslanDev/opencode-venice-web](https://github.com/CanArslanDev/opencode-venice-web) with a native Anthropic Messages API adapter, Claude Desktop Gateway compatibility, isolated launchers, Effort/Reasoning controls, and large-context hybrid routing.
+> Built on top of [CanArslanDev/opencode-venice-web](https://github.com/CanArslanDev/opencode-venice-web) with a native Anthropic Messages API adapter, Claude Desktop Gateway compatibility, isolated launchers, Effort/Reasoning controls, and model-based routing.
 
 ---
 
@@ -23,7 +23,7 @@ Claude Code / Claude Desktop ──HTTP──> 127.0.0.1:3456 ──HTTPS + sess
   - `Low` → `disabled` (fastest)
   - `Medium` → `adaptive`
   - `High` / `Extra` / `Max` → `enabled`
-- **Hybrid routing** uses `/api/inference/chat` for text up to 135,000 characters. Larger text requests switch to `/api/inference/chat/agents/ad-hoc` when the selected model has an agent ID. Images use the agent route.
+- **Model-based routing** sends every turn for models with an `adHocId` directly to `/api/inference/chat/agents/ad-hoc`, including short prompts and retries. Models without an agent ID use `/api/inference/chat` for text. Image input requires an ad-hoc model.
 - **Client tools** use a text JSON format on ad-hoc. If Venice intercepts an operation, the proxy cancels that attempt and requests complete arguments again.
 - **Credit-safe by default**: Built-in `claude-*` names (including Claude Desktop's background title/helper calls) automatically map to the default free model (`deepseek-v4-1-flash-1214`) unless you explicitly select a `(credit)` model from the picker or opt in via `VENICE_WEB_ANTHROPIC_ALLOW_CREDIT=1` / `credit:<model>`.
 - **Active Venice web text models + free image generation/editing**: Free models listed first as `(free)`, paid credit models after as `(credit)`.
@@ -101,14 +101,14 @@ One-time setup inside the isolated Claude Desktop window:
 | **DeepSeek V4.1 Flash (1214) (free)** *(default)* | `deepseek-v4-1-flash-1214` | 1M | General coding, Cowork & Code, very long sessions |
 | **GLM 5.3 Flash (free)** | `z-ai-glm-5-3-flash` | 1M | Fast agentic tool loops & long sessions |
 | **DeepSeek V4.1 Flash Uncensored (free)** | `deepseek-v4-1-flash-uncensored` | 524K | Uncensored long-context work |
-| **Qwen 3.8 27B (free)** | `qwen-3-8-27b` | 262K | Strong reasoning under 135 KB |
-| **GLM 5.2 (free)** | `zai-org-glm-5.2` | 1M | Strong reasoning under 135 KB |
+| **Qwen 3.8 27B (free)** | `qwen-3-8-27b` | 262K | Reasoning via plain chat |
+| **GLM 5.2 (free)** | `zai-org-glm-5.2` | 1M | Reasoning via plain chat |
 
 The current free and `(credit)` models are listed in [`src/lib/models.mjs`](src/lib/models.mjs).
 
 ### Updating models when Venice adds new ones
 
-The updater fetches both the web catalogue and the ad-hoc picker. Each matched entry stores an `adHocId`. For example, plain chat uses `deepseek-v4-1-flash-1214` and ad-hoc uses `deepseek-v4-1-flash`. Existing clients can keep the shorter ID. If either fetch fails, the current catalogue stays in place.
+The updater fetches both the web catalogue and the ad-hoc picker. Each matched entry stores an `adHocId`. For example, clients can request either `deepseek-v4-1-flash-1214` or `deepseek-v4-1-flash`. Both go straight to ad-hoc as `deepseek-v4-1-flash`. The proxy logs the actual route and model ID for each attempt. If either fetch fails, the current catalogue stays in place.
 
 ```sh
 npm run update-models -- --dry-run  # preview
@@ -148,6 +148,7 @@ All environment variables are optional:
 | `VENICE_WEB_ANTHROPIC_MODEL` | `deepseek-v4-1-flash-1214` | Free Venice model mapped to built-in `claude-*` names |
 | `VENICE_WEB_ANTHROPIC_SMALL_MODEL` | `deepseek-v4-1-flash-1214` | Free Venice model mapped to `claude-haiku-*` |
 | `VENICE_WEB_ANTHROPIC_ALLOW_CREDIT` | `0` | Set to `1` to allow built-in `claude-*` IDs to hit paid credit models |
+| `VENICE_WEB_JUDGE_MODEL` | `qwen3-5-35b-a3b` | The internal judge follows its own model’s route. Set an empty value to reuse the requested model. |
 | `VENICE_WEB_ADHOC_NO_REASONING` | `0` | Set to `1` to force reasoning off on `agents/ad-hoc` tool turns |
 | `VENICE_WEB_DEBUG` | `0` | Verbose upstream/retry debug logging |
 
