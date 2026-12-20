@@ -53,6 +53,11 @@ Use "done" with client_actions set to [] and the actual final results in content
 const ACTION_REMINDER =
   'Write one JSON document in the message body. If work remains, describe the next step in client_actions with "status":"continue" and complete input. Otherwise include your answer in content and set client_actions to [].'
 
+// Repeat the opening JSON and the full action shape at the end of the
+// prompt. With reasoning on, DeepSeek can otherwise switch to a native call.
+const DEEPSEEK_ACTION_REMINDER =
+  `Return a JSON document as the entire assistant message. Start your answer with {"content": and finish it with }. For the next step, fill in ${ACTION_EXAMPLE} with the actual name and complete input. The client handles these actions after reading your text. If finished or asking a question, use "done" or "ask" with your text in content and an empty client_actions array.`
+
 function actionRetryReminder(reminder, detectedNames) {
   if (reminder === NATIVE_CALL_REMINDER || reminder === DROPPED_NATIVE_REMINDER) {
     const hint = detectedNames.length ? ` Previous operation names: ${JSON.stringify(detectedNames)}.` : ''
@@ -632,6 +637,7 @@ export function toVeniceRequest(body) {
   }
   if (!Array.isArray(body.messages) || body.messages.length === 0) throw new Error('messages must not be empty')
 
+  const reasoning = reasoningMode(body)
   const compaction = isCompactionNoToolsRequest(body)
   let tools = body.tool_choice === 'none' || compaction ? [] : (body.tools ?? [])
   const direct = tools.filter((tool) => tool?.function?.name && !WRAPPER_TOOLS.has(tool.function.name))
@@ -727,13 +733,16 @@ export function toVeniceRequest(body) {
     const last = messages[messages.length - 1]
     const lastText = last?.content?.find((part) => part.type === 'output_text')?.text
     const afterToolResult = typeof lastText === 'string' && lastText.startsWith('{"tool_result"')
+    const agentReminder = MODELS[targetModel].adHocId === 'deepseek-v4-1-flash' && reasoning.reasoningMode !== 'disabled'
+      ? DEEPSEEK_ACTION_REMINDER
+      : ACTION_REMINDER
     const reminder = last?.role === 'user' && afterToolResult ? REMINDER_AFTER_TOOL : REMINDER_FIRST_TURN
     messages.push({
       id: randomUUID(),
       type: 'message',
       status: 'completed',
       role: 'user',
-      content: [outputText(`(format reminder) ${reminder}`, `(format reminder) ${ACTION_REMINDER}`)],
+      content: [outputText(`(format reminder) ${reminder}`, `(format reminder) ${agentReminder}`)],
     })
   }
 
@@ -755,7 +764,7 @@ export function toVeniceRequest(body) {
       messages: withImagesLast(messages),
       tools: [],
       clientTools: [],
-      ...reasoningMode(body),
+      ...reasoning,
     },
     toolNames: names,
     toolSchemas: new Map(tools.map((tool) => [tool.function.name, tool.function.parameters ?? {}])),

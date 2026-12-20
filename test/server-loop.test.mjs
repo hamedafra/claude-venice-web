@@ -598,6 +598,19 @@ test('an invalid batch can still be repaired by a later retry', async () => {
   assert.equal(parts.at(-1).choices[0].finish_reason, 'tool_calls')
 })
 
+test('DeepSeek reasoning turns carry the JSON example on the first attempt without changing effort', () => {
+  for (const [effort, expected] of [['high', 'enabled'], ['medium', 'adaptive'], ['none', 'disabled']]) {
+    const { request } = toVeniceRequest({ ...toolBody, reasoning_effort: effort })
+    const payload = withAdHocToolGuard(request)
+    const reminder = payload.messages.at(-1).content[0].text
+    assert.equal(payload.reasoningMode, expected)
+    assert.equal(reminder.includes('{"content":"","status":"continue","client_actions":['), expected !== 'disabled')
+    assert.doesNotMatch(request.messages.at(-1).content[0].text, /client_actions/)
+  }
+  const other = toVeniceRequest({ ...toolBody, model: 'z-ai-glm-5-3-flash', reasoning_effort: 'high' })
+  assert.doesNotMatch(withAdHocToolGuard(other.request).messages.at(-1).content[0].text, /Start your answer/)
+})
+
 test('a short agent request reformats only proxy-generated history and reminders', async () => {
   const input = { command: 'echo "tool_calls"' }
   const user = '(format reminder) "tool_calls" is user text'
